@@ -52,7 +52,8 @@ machine-readable API is at `/openapi.json`.
 Lengths count characters (code points), not bytes. Both 200 and 201 return the stored row: the fields above plus `platform`
 (`3ds`, `xbox`, `switch` or `gba`, from the token's `azp`; never send it). Keep the same id across retries: a known
 (platform, id) returns the stored row unchanged, even when the new fields differ. The row always has `scope` (`""` for a
-rating sent without one).
+rating sent without one) and `receivedAt`, the Unix seconds of the server's clock when it first stored the rating (a retry
+keeps it; `null` for ratings stored before the service recorded it).
 
 The scope keeps the ratings of two shops apart (e.g. the live `tickets.hamburg.ccc.de` and a local `127.0.0.1:8345` with
 the same organizer and event). There is no read API; reports on the database filter by it, e.g.
@@ -64,7 +65,8 @@ the same organizer and event). There is no read API; reports on the database fil
 otherwise, also for another platform's id). The drawing is stored as `{platform}-{id}.png` in `DRAWINGS_PATH`, written to a
 temporary file and renamed, so it is never half written. Answers `{"platform":"3ds","id":"…","bytes":1234}`: 201 for a new
 drawing, 200 when the same bytes are stored already, and 200 when it **replaces** a different drawing of the rating (the
-console's latest one wins; a retry after a lost answer is harmless either way).
+console's latest one wins; a retry after a lost answer is harmless either way). The database keeps the server time of the latest stored
+drawing as `drawingAt` (the same bytes again leave it unchanged).
 
 ### Errors
 
@@ -104,7 +106,8 @@ protection against forged ratings.
 Compose publishes host port **3023** and keeps the database and the drawings in the named volume `ratings`. The process runs as
 the unprivileged `node` user. The generated backup/restore workflows cover named Compose volumes; for a consistent manual
 snapshot stop the app first (the WAL/SHM files belong to the database). A database of the first version gets the `scope`
-column at start (`ALTER TABLE`, its ratings with `""`).
+column at start (`ALTER TABLE`, its ratings with `""`); an older database gets the `receivedAt` and `drawingAt` columns the
+same way, its ratings with `receivedAt` `NULL` and its stored drawings dated by their files' modification time.
 
 ## Development and deployment
 

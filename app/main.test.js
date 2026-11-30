@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { generateKeyPair, exportJWK, createLocalJWKSet, SignJWT } from 'jose';
 import { DatabaseSync } from 'node:sqlite';
 import { createApp } from './main.js';
@@ -62,7 +62,7 @@ test('stores a rating with the platform of its token and is idempotent per platf
     const created = await post();
     assert.equal(created.status, 201);
     const row = await created.json();
-    assert.deepEqual(row, { platform: '3ds', ...valid, scope: '' });
+    assert.deepEqual(row, { platform: '3ds', ...valid, scope: '', receivedAt: nowSeconds });
     const retry = await post({ ...valid, content: 1, tour: 'changed' });
     assert.equal(retry.status, 200);
     assert.deepEqual(await retry.json(), row);
@@ -74,7 +74,7 @@ test('stores a rating with the platform of its token and is idempotent per platf
     const skipped = { ...valid, id: 'skipped', session: null, content: null, guide: null, duration: null, game_title_id: null, game_name: null, game_type: null };
     const stored = await post(skipped);
     assert.equal(stored.status, 201);
-    assert.deepEqual(await stored.json(), { platform: '3ds', ...skipped, scope: '' });
+    assert.deepEqual(await stored.json(), { platform: '3ds', ...skipped, scope: '', receivedAt: nowSeconds });
     const longest = { ...valid, id: 'x'.repeat(64), session: 's'.repeat(64), organizer: 'o'.repeat(64), event: 'e'.repeat(64), tour: 'ü'.repeat(200),
         game_title_id: 't'.repeat(32), game_name: 'g'.repeat(200), build: 'b'.repeat(64), item_id: 0, time: 0, content: 1, guide: 5, game_type: 'arcade', lang: 'en' };
     assert.equal((await post(longest)).status, 201);
@@ -115,7 +115,7 @@ test('stores the optional shop scope, the legacy scope "" without one', async t 
     for (const [index, scope] of scopes.entries()) {
         const response = await post({ ...valid, id: `scoped-${index}`, scope });
         assert.equal(response.status, 201, scope);
-        assert.deepEqual(await response.json(), { platform: '3ds', ...valid, id: `scoped-${index}`, scope });
+        assert.deepEqual(await response.json(), { platform: '3ds', ...valid, id: `scoped-${index}`, scope, receivedAt: nowSeconds });
     }
     assert.equal((await (await post()).json()).scope, '');
     // A retry returns the stored row, whatever scope it sends.
@@ -142,7 +142,7 @@ test('a database without the scope column gets one, its ratings of the legacy sc
     const { post } = await fixture(t, { databasePath, drawingsPath: `${directory}/drawings` });
     const known = await post();
     assert.equal(known.status, 200);
-    assert.deepEqual(await known.json(), { platform: '3ds', ...valid, scope: '' });
+    assert.deepEqual(await known.json(), { platform: '3ds', ...valid, scope: '', receivedAt: null });
     const scoped = await post({ ...valid, id: 'new', scope: 'tickets.hamburg.ccc.de/hackertours/40c3' });
     assert.equal(scoped.status, 201);
     assert.equal((await scoped.json()).scope, 'tickets.hamburg.ccc.de/hackertours/40c3');
@@ -239,4 +239,62 @@ test('a platform without a client id is refused', async t => {
     const { post } = await fixture(t, { clients: { switch: 'console-switch' } });
     assert.equal((await post(valid, await token('console-3ds'))).status, 403);
     assert.equal((await post(valid, await token('console-switch'))).status, 201);
+});
+
+test('records the server receive time of a rating and of its latest drawing, unchanged by retries', async t => {
+    let clock = nowSeconds * 1000 + 999;
+    const directory = mkdtempSync(`.test-data-${process.pid}-`);
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const databasePath = `${directory}/ratings.sqlite`;
+    const { post, put } = await fixture(t, { databasePath, drawingsPath: `${directory}/drawings`, now: () => clock });
+    assert.equal((await (await post({ ...valid, time: 1 })).json()).receivedAt, nowSeconds);
+    clock += 1800000;
+    const retry = await post();
+    assert.equal(retry.status, 200);
+    assert.equal((await retry.json()).receivedAt, nowSeconds);
+    const drawingAt = () => {
+        const db = new DatabaseSync(databasePath, { readOnly: true });
+        try { return db.prepare('SELECT drawingAt FROM ratings WHERE id = ?').get(valid.id).drawingAt; } finally { db.close(); }
+    };
+    assert.equal(drawingAt(), null);
+    assert.equal((await put()).status, 201);
+    assert.equal(drawingAt(), nowSeconds + 1800);
+    clock += 60000;
+    assert.equal((await put()).status, 200);
+    assert.equal(drawingAt(), nowSeconds + 1800, 'the same bytes again change nothing');
+    assert.equal((await put(valid.id, png(9))).status, 200);
+    assert.equal(drawingAt(), nowSeconds + 1860);
+});
+
+test('a database of the first version gets scope, receivedAt and drawingAt in place, drawings dated by their files', async t => {
+    const directory = mkdtempSync(`.test-data-${process.pid}-`);
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const databasePath = `${directory}/ratings.sqlite`;
+    const old = new DatabaseSync(databasePath);
+    old.exec(`CREATE TABLE ratings (
+            platform TEXT NOT NULL, id TEXT NOT NULL, time INTEGER NOT NULL, session TEXT,
+            organizer TEXT NOT NULL, event TEXT NOT NULL, item_id INTEGER NOT NULL, tour TEXT NOT NULL, lang TEXT NOT NULL,
+            content INTEGER, guide INTEGER, duration TEXT,
+            game_title_id TEXT, game_name TEXT, game_type TEXT, build TEXT NOT NULL,
+            PRIMARY KEY (platform, id)
+        );`);
+    const columns = Object.keys(valid);
+    const insert = old.prepare(`INSERT INTO ratings (platform, ${columns.join(', ')}) VALUES (?, ${columns.map(() => '?').join(', ')})`);
+    insert.run('3ds', ...Object.values(valid));
+    insert.run('gba', ...Object.values({ ...valid, id: 'no-drawing' }));
+    old.close();
+    mkdirSync(`${directory}/drawings`);
+    writeFileSync(`${directory}/drawings/3ds-${valid.id}.png`, png(1));
+    utimesSync(`${directory}/drawings/3ds-${valid.id}.png`, nowSeconds - 100, nowSeconds - 100);
+    const { server } = await fixture(t, { databasePath, drawingsPath: `${directory}/drawings` });
+    await new Promise(resolve => { server.closeAllConnections(); server.close(resolve); });
+    const db = new DatabaseSync(databasePath, { readOnly: true });
+    t.after(() => db.close());
+    assert.deepEqual(db.prepare('SELECT platform, id, scope, receivedAt, drawingAt FROM ratings ORDER BY platform').all().map(row => ({ ...row })), [
+        { platform: '3ds', id: valid.id, scope: '', receivedAt: null, drawingAt: nowSeconds - 100 },
+        { platform: 'gba', id: 'no-drawing', scope: '', receivedAt: null, drawingAt: null },
+    ]);
+    // Reopening a migrated database changes nothing.
+    const again = await fixture(t, { databasePath, drawingsPath: `${directory}/drawings` });
+    assert.equal((await again.post()).status, 200);
 });

@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { openapi } from './openapi.js';
 
@@ -73,15 +73,27 @@ export function createApp({
             organizer TEXT NOT NULL, event TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', item_id INTEGER NOT NULL, tour TEXT NOT NULL, lang TEXT NOT NULL,
             content INTEGER, guide INTEGER, duration TEXT,
             game_title_id TEXT, game_name TEXT, game_type TEXT, build TEXT NOT NULL,
+            receivedAt INTEGER, drawingAt INTEGER,
             PRIMARY KEY (platform, id)
         );`);
+    const hasColumn = name => Boolean(db.prepare('SELECT name FROM pragma_table_info(\'ratings\') WHERE name = ?').get(name));
     // A database of the first version has no scope column: its ratings are of the legacy scope.
-    if (!db.prepare('SELECT name FROM pragma_table_info(\'ratings\') WHERE name = \'scope\'').get()) {
-        db.exec(`ALTER TABLE ratings ADD COLUMN scope TEXT NOT NULL DEFAULT ''`);
+    if (!hasColumn('scope')) db.exec(`ALTER TABLE ratings ADD COLUMN scope TEXT NOT NULL DEFAULT ''`);
+    // Older databases have no receive times: their ratings keep NULL, their drawings get the file's modification time.
+    if (!hasColumn('receivedAt')) db.exec('ALTER TABLE ratings ADD COLUMN receivedAt INTEGER');
+    if (!hasColumn('drawingAt')) {
+        db.exec('ALTER TABLE ratings ADD COLUMN drawingAt INTEGER');
+        const backfill = db.prepare('UPDATE ratings SET drawingAt = ? WHERE platform = ? AND id = ?');
+        for (const name of readdirSync(drawingsPath)) {
+            const file = /^(3ds|xbox|switch|gba)-(.+)\.png$/.exec(name);
+            if (file) backfill.run(Math.floor(statSync(join(drawingsPath, name)).mtimeMs / 1000), file[1], file[2]);
+        }
     }
     const columns = ['platform', ...names];
-    const insert = db.prepare(`INSERT INTO ratings (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`);
-    const byId = db.prepare(`SELECT ${columns.join(', ')} FROM ratings WHERE platform = ? AND id = ?`);
+    const insert = db.prepare(`INSERT INTO ratings (${columns.join(', ')}, receivedAt) VALUES (${columns.map(() => '?').join(', ')}, ?)`);
+    const byId = db.prepare(`SELECT ${columns.join(', ')}, receivedAt FROM ratings WHERE platform = ? AND id = ?`);
+    const drawn = db.prepare('UPDATE ratings SET drawingAt = ? WHERE platform = ? AND id = ?');
+    const seconds = () => Math.floor(now() / 1000);
     const buckets = new Map();
 
     const send = (res, status, value, headers = {}) => {
@@ -139,7 +151,7 @@ export function createApp({
         const rating = { ...defaults, ...body };
         const existing = byId.get(platform, rating.id);
         if (existing) return send(res, 200, existing);
-        insert.run(platform, ...names.map(name => rating[name]));
+        insert.run(platform, ...names.map(name => rating[name]), seconds());
         return send(res, 201, byId.get(platform, body.id));
     };
 
@@ -164,6 +176,7 @@ export function createApp({
         try {
             writeFileSync(temporary, png, { flush: true });
             renameSync(temporary, file);
+            drawn.run(seconds(), platform, id);
         } catch (error) {
             rmSync(temporary, { force: true });
             throw error;

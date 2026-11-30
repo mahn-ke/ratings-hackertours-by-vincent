@@ -29,8 +29,12 @@ const submission = {
     },
 };
 const rating = {
-    type: 'object', additionalProperties: false, required: ['platform', ...submission.required, 'scope'],
-    properties: { platform, ...submission.properties, scope: { ...submission.properties.scope, pattern: undefined, description: 'The submitted shop scope, or "" for a rating without one.' } },
+    type: 'object', additionalProperties: false, required: ['platform', ...submission.required, 'scope', 'receivedAt'],
+    properties: {
+        platform, ...submission.properties,
+        scope: { ...submission.properties.scope, pattern: undefined, description: 'The submitted shop scope, or "" for a rating without one.' },
+        receivedAt: nullable({ type: 'integer', minimum: 0, description: 'Unix seconds when the server first stored the rating (server clock); a retry keeps it. Null for ratings stored before the service recorded it.' }),
+    },
 };
 const drawing = {
     type: 'object', additionalProperties: false, required: ['platform', 'id', 'bytes'],
