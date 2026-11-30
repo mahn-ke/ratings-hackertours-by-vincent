@@ -4,8 +4,8 @@ Hosts the container serving [ratings.hackertours.by.vincent.mahn.ke](https://rat
 
 The tour ratings of the Hackertours consoles (Nintendo 3DS, Xbox 360, Nintendo Switch, and the Game Boy Advance through its
 link server): after a tour a guest rates its content and its guide (1–5 stars), says whether it was too short or too long, and
-may leave a drawing. The ratings are for the team: there is **no public read API**. A rating carries no personal data, and no
-address is logged.
+may leave a drawing. The ratings are for the team: there is **no public read API**, only the [admin viewer](#admin-viewer)
+behind the SSO login. A rating carries no personal data, and no address is logged.
 
 Node.js 26, built-in SQLite (WAL) and a directory of PNG files. Keycloak client-credentials authentication with the consoles'
 service accounts of the shared high scores (and the GBA link server's); the platform of a rating is the token's `azp`. The
@@ -19,6 +19,7 @@ machine-readable API is at `/openapi.json`.
 | GET | `/openapi.json` | None | the OpenAPI 3.0 description |
 | POST | `/api/ratings` | Bearer access token | 201 for a new rating, 200 for a known id |
 | PUT | `/api/ratings/{id}/drawing` | Bearer access token | 201 for a new drawing, 200 for the same or a replaced one |
+| GET | `/admin` and `/admin/…` | SSO login, administrators only | the [admin viewer](#admin-viewer) (HTML, not part of the API) |
 
 ### POST /api/ratings
 
@@ -56,7 +57,7 @@ rating sent without one) and `receivedAt`, the Unix seconds of the server's cloc
 keeps it; `null` for ratings stored before the service recorded it).
 
 The scope keeps the ratings of two shops apart (e.g. the live `tickets.hamburg.ccc.de` and a local `127.0.0.1:8345` with
-the same organizer and event). There is no read API; reports on the database filter by it, e.g.
+the same organizer and event). There is no read API; the admin viewer and reports on the database filter by it, e.g.
 `SELECT * FROM ratings WHERE scope = 'tickets.hamburg.ccc.de/hackertours/40c3'` (`scope = ''` for released apps).
 
 ### PUT /api/ratings/{id}/drawing
@@ -74,6 +75,36 @@ JSON `{"error":"description"}`: 400 for invalid input (fields, content type, siz
 `WWW-Authenticate: Bearer` for absent, invalid or expired tokens, 403 for a token of another client, 404 for unknown routes and
 ratings, and 429 for the per-client quota (120 requests per fixed server minute, POST and PUT together, including invalid
 ones) with `Retry-After` seconds. A network failure or 5xx can be retried with the same id.
+
+## Admin viewer
+
+`/admin` shows the ratings to administrators: a Keycloak account whose access token has the client role `manage-users` of
+`realm-management` (`resource_access["realm-management"].roles`, the check of reports-by-vincent). Anyone else gets only a
+login button, or "not authorised" after logging in; the drawing and delete routes answer 403 without an admin session.
+
+- **Login:** `/admin/login` starts the authorization-code flow of the confidential client `OAUTH_CLIENT_ID` with PKCE (S256),
+  `state` and `nonce`, kept for 10 minutes in an encrypted `ratings_login` cookie. `/admin/callback` redeems the code at the
+  realm's token endpoint (client secret by HTTP Basic), verifies the `id_token` (RS256, the realm's JWKS, issuer, audience,
+  expiry, nonce) and the access token (issuer, expiry, `azp` = the client), and checks the role. An admin gets the encrypted
+  session cookie `ratings_session` (A256GCM with a key derived from `SESSION_SECRET`, 12 hours, `Path=/admin`, `HttpOnly`,
+  `SameSite=Lax`, `Secure` when `APP_BASE_URL` is https). The role is checked at login: removing it takes effect at the next
+  login, at the latest after 12 hours. `/admin/logout` deletes the session cookie (the Keycloak session stays).
+- **Filters:** the shop server (the scope's `host[:port][/prefix]`, or "legacy (no scope)" for ratings without one), the event
+  (`organizer/event`), the platform and the tour (`item_id`). Without a choice the page shows the newest server and its newest
+  event.
+- **List:** the ratings grouped by tour and day (Europe/Berlin), an overview table of the groups with their number of
+  ratings, content and guide averages and duration distribution, then the ratings themselves, 100 per page: platform and id,
+  the console's `time` and the server's `receivedAt` (Europe/Berlin), the content and guide faces, the duration, the language,
+  the favourite game (`game_name`, `game_title_id`, `game_type` of the Xbox 360 and the GBA), the build, and the drawing with
+  its `drawingAt`.
+- **Drawings:** `GET /admin/drawings/{platform}/{id}.png`, admins only, `Cache-Control: private, no-store`.
+- **Delete:** `POST /admin/delete` (a form behind a "Delete…" disclosure of each rating) deletes a rating with its drawing, or
+  only the drawing. It needs the session's CSRF token, refuses another `Origin` and cross-site `Sec-Fetch-Site`, and logs the
+  platform and id. A console that still retries a deleted rating stores it again (its queue normally sent it long before).
+
+The pages are server-rendered HTML with inline CSS, no script, and a `Content-Security-Policy` of `default-src 'none'`. Without
+all four settings below the viewer is off (503 at `/admin`); with only some of them, a `SESSION_SECRET` shorter than 32
+characters or an invalid `APP_BASE_URL`, it is off with a warning in the log (the values are never logged).
 
 ## Console configuration
 
@@ -102,6 +133,9 @@ protection against forged ratings.
 | DRAWINGS_PATH | `/data/drawings` (created at start) |
 | OAUTH_URL | `https://sso.by.vincent.mahn.ke/realms/sso.by.vincent.mahn.ke` (exact issuer) |
 | OAUTH_CONSOLE_3DS_CLIENT_ID, `..._XBOX_...`, `..._SWITCH_...`, `..._GBA_...` | the clients allowed to submit: at least one, all distinct; a platform without one gets 403 |
+| OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET | the admin viewer's confidential Keycloak client (secrets of the `oauth_clients` entry in `mahn-ke/repos`) |
+| SESSION_SECRET | the admin viewer's cookie key: at least 32 random characters, e.g. `openssl rand -base64 48`; changing it logs everyone out |
+| APP_BASE_URL | `https://ratings.hackertours.by.vincent.mahn.ke` in Compose: the callback is `{APP_BASE_URL}/admin/callback`, and cookies are `Secure` when it is https |
 
 Compose publishes host port **3023** and keeps the database and the drawings in the named volume `ratings`. The process runs as
 the unprivileged `node` user. The generated backup/restore workflows cover named Compose volumes; for a consistent manual
@@ -117,16 +151,22 @@ npm ci
 npm test
 OAUTH_CONSOLE_3DS_CLIENT_ID=highscores-hackertours-3ds \
 DATABASE_PATH=./ratings.sqlite DRAWINGS_PATH=./drawings npm start
+# With the admin viewer: a Keycloak client whose redirect URIs allow http://localhost:3000/admin/callback.
+OAUTH_CLIENT_ID=… OAUTH_CLIENT_SECRET=… SESSION_SECRET="$(openssl rand -base64 48)" APP_BASE_URL=http://localhost:3000 \
+OAUTH_CONSOLE_3DS_CLIENT_ID=highscores-hackertours-3ds DATABASE_PATH=./ratings.sqlite DRAWINGS_PATH=./drawings npm start
 # The deploy workflow uses this exact test target:
 docker build --target test .
 ```
 
-Tests use locally generated RSA keys and an injected local JWKS; no Keycloak or network service is contacted. Their files are
+Tests use locally generated RSA keys and an injected local JWKS, and a fake Keycloak token endpoint on a loopback port for the
+admin login; no Keycloak or network service is contacted. Their files are
 project-relative and removed afterwards.
 
 The repository, DNS/proxy setup, deployment and volume backup workflows, `infrastructure/` and `service/` scaffolding are
 generated by `mahn-ke/repos`, which also sets the Actions secrets `OAUTH_URL` and `OAUTH_CONSOLE_{3DS,XBOX,SWITCH,GBA}_CLIENT_ID`
-(the ids only, never the client secrets). Compose passes only those into the service.
+(the ids only, never the consoles' client secrets) and, through its `oauth_clients` entry `ratings.hackertours`, the admin
+viewer's `OAUTH_CLIENT_ID` and `OAUTH_CLIENT_SECRET`. `SESSION_SECRET` is an Actions secret set by hand. Compose passes only
+these into the service.
 
 ### First push after Terraform creates the repository
 

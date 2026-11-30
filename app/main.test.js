@@ -1,14 +1,45 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { generateKeyPair, exportJWK, createLocalJWKSet, SignJWT } from 'jose';
 import { DatabaseSync } from 'node:sqlite';
 import { createApp } from './main.js';
 
-const issuer = 'https://keycloak.example/realms/test';
 const nowSeconds = 1792956000;
 const { privateKey, publicKey } = await generateKeyPair('RS256');
+// A fake Keycloak realm for the admin login: its token endpoint redeems the codes a test registers in `codes`, checking the client's
+// credentials, the redirect URI and the PKCE verifier, and signs the tokens with the local key.
+const adminClient = { oidcClientId: 'ratings-admin', oidcClientSecret: 'test-only-client-secret', sessionSecret: 'test-only-session-secret-0123456789abcdef', appBaseUrl: 'https://ratings.test' };
+const codes = new Map();
+const tokenRequests = [];
+const provider = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const form = new URLSearchParams(Buffer.concat(chunks).toString());
+    const reply = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (req.method !== 'POST' || req.url !== '/realms/test/protocol/openid-connect/token') return reply(404, { error: 'not found' });
+    tokenRequests.push(Object.fromEntries(form));
+    const expected = `Basic ${Buffer.from(`${adminClient.oidcClientId}:${adminClient.oidcClientSecret}`).toString('base64')}`;
+    if (req.headers.authorization !== expected) return reply(401, { error: 'invalid_client' });
+    const grant = codes.get(form.get('code'));
+    codes.delete(form.get('code'));
+    if (!grant || form.get('grant_type') !== 'authorization_code' || form.get('redirect_uri') !== grant.redirectUri
+        || createHash('sha256').update(form.get('code_verifier') || '').digest('base64url') !== grant.challenge) return reply(400, { error: 'invalid_grant' });
+    const sign = (claims, key = privateKey) => new SignJWT(claims).setProtectedHeader({ alg: 'RS256', kid: 'local' }).setIssuer(grant.issuer ?? issuer)
+        .setSubject('user-1').setIssuedAt(nowSeconds).setExpirationTime(nowSeconds + 300).sign(key);
+    reply(200, {
+        token_type: 'Bearer', expires_in: 300,
+        id_token: await sign({ aud: grant.audience ?? adminClient.oidcClientId, azp: adminClient.oidcClientId, nonce: grant.nonce, preferred_username: 'test-admin' }, grant.key),
+        access_token: await sign({ azp: grant.azp ?? adminClient.oidcClientId, resource_access: grant.resourceAccess }),
+    });
+});
+provider.listen(0, '127.0.0.1');
+await once(provider, 'listening');
+after(() => { provider.closeAllConnections(); provider.close(); });
+const issuer = `http://127.0.0.1:${provider.address().port}/realms/test`;
 const jwk = { ...await exportJWK(publicKey), kid: 'local', alg: 'RS256', use: 'sig' };
 const jwks = createLocalJWKSet({ keys: [jwk] });
 const clients = { '3ds': 'console-3ds', xbox: 'console-xbox', switch: 'console-switch', gba: 'console-gba' };
@@ -297,4 +328,311 @@ test('a database of the first version gets scope, receivedAt and drawingAt in pl
     // Reopening a migrated database changes nothing.
     const again = await fixture(t, { databasePath, drawingsPath: `${directory}/drawings` });
     assert.equal((await again.post()).status, 200);
+});
+
+// ---- Admin viewer ----
+
+const cookieOf = (response, name) => response.headers.getSetCookie().find(value => value.startsWith(`${name}=`));
+const cookieValue = (response, name) => /^[^=]+=([^;]+)/.exec(cookieOf(response, name) || '')?.[1];
+const admin = (options = {}) => ({ ...adminClient, ...options });
+
+// Logs in through /admin/login, the fake realm and /admin/callback; `grant` changes what the realm issues.
+async function login(base, grant = {}) {
+    const start = await fetch(`${base}/admin/login`, { redirect: 'manual' });
+    const location = new URL(start.headers.get('location'));
+    const query = location.searchParams;
+    const code = randomBytes(8).toString('hex');
+    codes.set(code, {
+        challenge: query.get('code_challenge'), nonce: query.get('nonce'), redirectUri: query.get('redirect_uri'),
+        resourceAccess: { 'realm-management': { roles: ['view-users', 'manage-users'] } }, ...grant,
+    });
+    const transaction = cookieValue(start, 'ratings_login');
+    const callback = await fetch(`${base}/admin/callback?code=${code}&state=${encodeURIComponent(query.get('state'))}`, {
+        redirect: 'manual', headers: { cookie: `ratings_login=${transaction}` },
+    });
+    const value = cookieValue(callback, 'ratings_session');
+    return { start, location, callback, transaction, session: value ? `ratings_session=${value}` : null };
+}
+
+async function adminFixture(t, options = {}) {
+    const context = await fixture(t, { ...admin(), rateLimit: 10000, ...options });
+    const get = (path, session, init = {}) => fetch(`${context.base}${path}`, { redirect: 'manual', ...init, headers: { ...(session && { cookie: session }), ...init.headers } });
+    const remove = (session, form, headers = {}) => fetch(`${context.base}/admin/delete`, {
+        method: 'POST', redirect: 'manual', body: new URLSearchParams(form).toString(),
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...(session && { cookie: session }), ...headers },
+    });
+    return { ...context, get, remove };
+}
+
+const secret = { ...valid, id: 'secret-1', tour: 'Secret Tour Title', scope: 'tickets.hamburg.ccc.de/hackertours/40c3' };
+const csrfOf = html => /name="csrf" value="([^"]+)"/.exec(html)?.[1];
+
+test('the admin viewer is off without its settings and shows no data', async t => {
+    for (const options of [{}, { ...admin(), sessionSecret: undefined }, { ...admin(), sessionSecret: 'short' }, { ...admin(), appBaseUrl: 'not a url' }]) {
+        const { post, put, base } = await fixture(t, options);
+        assert.equal((await post(secret)).status, 201);
+        assert.equal((await put(secret.id)).status, 201);
+        for (const path of ['/admin', '/admin/login', `/admin/drawings/3ds/${secret.id}.png`]) {
+            const response = await fetch(`${base}${path}`, { redirect: 'manual' });
+            assert.equal(response.status, 503, path);
+            const body = await response.text();
+            assert.match(body, /not configured/);
+            assert.doesNotMatch(body, /Secret Tour/);
+        }
+        assert.equal((await fetch(`${base}/admin/delete`, { method: 'POST' })).status, 503);
+    }
+});
+
+test('anonymous users and non-admins see a login button or "not authorised", never a rating or a drawing', async t => {
+    let clock = nowSeconds * 1000;
+    const { post, put, base, get, remove } = await adminFixture(t, { now: () => clock });
+    assert.equal((await post(secret)).status, 201);
+    assert.equal((await put(secret.id)).status, 201);
+    const other = await adminFixture(t, { sessionSecret: 'another-test-only-session-secret-0123456789' });
+    const foreign = (await login(other.base)).session;
+    assert.ok(foreign);
+    const expectAnonymous = async session => {
+        const page = await get('/admin', session);
+        assert.equal(page.status, 200);
+        const html = await page.text();
+        assert.match(html, /href="\/admin\/login"/);
+        assert.doesNotMatch(html, /Secret Tour|secret-1|csrf/);
+        const drawing = await get(`/admin/drawings/3ds/${secret.id}.png`, session);
+        assert.equal(drawing.status, 403);
+        assert.notEqual(drawing.headers.get('content-type'), 'image/png');
+        const deleted = await remove(session, { platform: '3ds', id: secret.id, what: 'rating', csrf: 'x' });
+        assert.equal(deleted.status, 403);
+        assert.equal((await remove(session, { platform: '3ds', id: secret.id, what: 'drawing', csrf: 'x' })).status, 403);
+    };
+    await expectAnonymous(null);
+    await expectAnonymous('ratings_session=garbage');
+    await expectAnonymous(foreign);
+    for (const resourceAccess of [{ 'realm-management': { roles: ['view-users'] } }, undefined, { account: { roles: ['manage-users'] } }, { 'realm-management': { roles: 'manage-users' } }]) {
+        const { callback, session } = await login(base, { resourceAccess });
+        assert.equal(callback.status, 403, JSON.stringify(resourceAccess));
+        const html = await callback.text();
+        assert.match(html, /Not authorised/);
+        assert.doesNotMatch(html, /Secret Tour/);
+        assert.equal(session, null);
+        assert.match(cookieOf(callback, 'ratings_session'), /Max-Age=0/);
+    }
+    // An admin session expires after 12 hours.
+    const { session } = await login(base);
+    assert.match(await (await get('/admin', session)).text(), /Secret Tour/);
+    clock += 12 * 3600 * 1000 + 1000;
+    await expectAnonymous(session);
+    assert.equal((await post(secret, await token())).status, 401, 'the console token expired meanwhile');
+    clock = nowSeconds * 1000;
+    assert.equal((await post(secret)).status, 200, 'nothing was deleted');
+});
+
+test('the admin login uses PKCE, state and nonce, and verifies the id_token and the access token', async t => {
+    const { base, get } = await adminFixture(t);
+    const ok = await login(base);
+    assert.equal(ok.location.origin + ok.location.pathname, `${issuer}/protocol/openid-connect/auth`);
+    const query = ok.location.searchParams;
+    assert.equal(query.get('client_id'), adminClient.oidcClientId);
+    assert.equal(query.get('redirect_uri'), 'https://ratings.test/admin/callback');
+    assert.equal(query.get('response_type'), 'code');
+    assert.equal(query.get('scope'), 'openid');
+    assert.equal(query.get('code_challenge_method'), 'S256');
+    for (const name of ['state', 'nonce', 'code_challenge']) assert.match(query.get(name), /^[A-Za-z0-9_-]{43}$/, name);
+    assert.match(cookieOf(ok.start, 'ratings_login'), /; Path=\/admin; Max-Age=600; HttpOnly; SameSite=Lax; Secure$/);
+    assert.equal(ok.callback.status, 302);
+    assert.equal(ok.callback.headers.get('location'), '/admin');
+    assert.match(cookieOf(ok.callback, 'ratings_session'), /; Path=\/admin; Max-Age=43200; HttpOnly; SameSite=Lax; Secure$/);
+    assert.match(cookieOf(ok.callback, 'ratings_login'), /^ratings_login=; .*Max-Age=0/);
+    assert.match(await (await get('/admin', ok.session)).text(), /test-admin/);
+    const request = tokenRequests.at(-1);
+    assert.equal(request.redirect_uri, 'https://ratings.test/admin/callback');
+    assert.match(request.code_verifier, /^[A-Za-z0-9_-]{43}$/);
+    assert.match((await get('/admin/login?prompt=login')).headers.get('location'), /[?&]prompt=login/);
+
+    // A callback without its login cookie, with another state, or a cancelled login.
+    const fresh = await get('/admin/login');
+    const state = new URL(fresh.headers.get('location')).searchParams.get('state');
+    const transaction = `ratings_login=${cookieValue(fresh, 'ratings_login')}`;
+    for (const [path, cookie] of [[`/admin/callback?code=x&state=${state}`, null], ['/admin/callback?code=x&state=other', transaction],
+        [`/admin/callback?error=access_denied&state=${state}`, transaction], [`/admin/callback?state=${state}`, transaction]]) {
+        const response = await get(path, cookie);
+        assert.equal(response.status, 400, path);
+        assert.equal(cookieValue(response, 'ratings_session'), undefined);
+    }
+    // Tokens that must not log in.
+    const wrongKey = await generateKeyPair('RS256');
+    for (const grant of [{ nonce: 'another-nonce' }, { key: wrongKey.privateKey }, { audience: 'another-client' }, { issuer: 'https://wrong.example/realms/test' },
+        { azp: 'another-client' }]) {
+        const { callback, session } = await login(base, grant);
+        assert.equal(callback.status, 401, JSON.stringify(Object.keys(grant)));
+        assert.equal(session, null);
+    }
+    // A wrong PKCE verifier: the realm refuses the code.
+    const { callback, session } = await login(base, { challenge: 'not-the-challenge' });
+    assert.equal(callback.status, 502);
+    assert.equal(session, null);
+
+    const logout = await get('/admin/logout', ok.session);
+    assert.equal(logout.status, 302);
+    assert.match(cookieOf(logout, 'ratings_session'), /^ratings_session=; .*Max-Age=0/);
+
+    const plain = await adminFixture(t, { appBaseUrl: 'http://localhost:3023' });
+    const local = await login(plain.base);
+    assert.equal(local.location.searchParams.get('redirect_uri'), 'http://localhost:3023/admin/callback');
+    assert.doesNotMatch(cookieOf(local.callback, 'ratings_session'), /Secure/);
+});
+
+test('the admin listing filters by shop server, event, platform and tour, grouped by tour and Berlin day with averages', async t => {
+    let clock = nowSeconds * 1000 - 600000;
+    const { post, put, get, base } = await adminFixture(t, { now: () => clock });
+    const hamburg = 'tickets.hamburg.ccc.de/hackertours/40c3';
+    const rate = async (rating, client = 'console-3ds') => assert.equal((await post({ ...valid, ...rating }, await token(client))).status, 201, rating.id);
+    await rate({ id: 'legacy', event: '39c3', item_id: 5, tour: '<b>Legacy</b> Tour', time: nowSeconds - 400 * 86400 });
+    clock += 60000;
+    await rate({ id: 'local', scope: '127.0.0.1:8345/hackertours/40c3', item_id: 17, tour: 'Local Tour' }, 'console-gba');
+    clock += 60000;
+    await rate({ id: 'a1', scope: hamburg, item_id: 17, tour: 'Tour Alpha', content: 5, guide: 4, duration: 'perfect', time: nowSeconds - 3600 });
+    await rate({ id: 'a2', scope: hamburg, item_id: 17, tour: 'Tour Alpha', content: 3, guide: 2, duration: 'too_long', time: nowSeconds,
+        game_title_id: '4D5307E6', game_name: 'Halo 3', game_type: 'disc', lang: 'en' }, 'console-xbox');
+    // 23:20 UTC is already the next day in Berlin.
+    await rate({ id: 'a3', scope: hamburg, item_id: 17, tour: 'Tour Alpha', content: null, guide: 1, duration: null, time: nowSeconds + 4 * 3600 }, 'console-xbox');
+    await rate({ id: 'b1', scope: hamburg, item_id: 18, tour: 'Tour Beta', content: 2, time: nowSeconds }, 'console-switch');
+    assert.equal((await put('a1')).status, 201);
+    const { session } = await login(base);
+    const html = async query => {
+        const response = await get(`/admin${query}`, session);
+        assert.equal(response.status, 200);
+        assert.match(response.headers.get('content-security-policy'), /default-src 'none'/);
+        assert.equal(response.headers.get('cache-control'), 'no-store');
+        return response.text();
+    };
+    const count = page => Number(/<p class="muted">(\d+) ratings · times in Europe\/Berlin/.exec(page)[1]);
+    const sections = page => [...page.matchAll(/<section id="g\d+"><h2>(.*?)<\/h2><p class="muted">(.*?)<\/p>/g)].map(match => `${match[1]} | ${match[2]}`);
+
+    // Without filters: the newest shop server and its newest event.
+    const page = await html('');
+    assert.match(page, /<option value="tickets.hamburg.ccc.de" selected>tickets.hamburg.ccc.de \(4\)<\/option>/);
+    assert.match(page, /<option value="127.0.0.1:8345">127.0.0.1:8345 \(1\)<\/option>/);
+    assert.match(page, /<option value="">legacy \(no scope\) \(1\)<\/option>/);
+    assert.match(page, /<option value="hackertours\/40c3" selected>/);
+    assert.equal(count(page), 4);
+    assert.deepEqual(sections(page), [
+        'Tour Alpha <span class="muted">#17</span> · So., 25.10.2026 | tickets.hamburg.ccc.de · hackertours/40c3 · 2 ratings · content Ø 4.0 · guide Ø 3.0',
+        'Tour Alpha <span class="muted">#17</span> · Mo., 26.10.2026 | tickets.hamburg.ccc.de · hackertours/40c3 · 1 ratings · content Ø – · guide Ø 1.0',
+        'Tour Beta <span class="muted">#18</span> · So., 25.10.2026 | tickets.hamburg.ccc.de · hackertours/40c3 · 1 ratings · content Ø 2.0 · guide Ø 4.0',
+    ]);
+    assert.match(page, /way too short 0 · too short 0 · perfect 1 · too long 1 · way too long 0<\/span>/);
+    assert.match(page, /way too short 0 · too short 0 · perfect 0 · too long 0 · way too long 0 · skipped 1<\/span>/);
+    assert.doesNotMatch(page, /Local Tour|Legacy/);
+    // A rating's details: platform, console time and receive time in Berlin, faces, duration, language, game, build, drawing.
+    const a2 = /<tr><td>Xbox 360<br><span class="muted">a2<\/span><\/td>(.*?)<\/tr>/.exec(page)[1];
+    assert.match(a2, /<td class="nowrap">25\.10\.2026, 20:20:00<\/td><td class="nowrap">25\.10\.2026, 20:12:00<\/td>/);
+    assert.match(a2, /😐<\/span> 3<\/td><td class="nowrap"><span class="face">🙁<\/span> 2<\/td><td>too long<\/td><td>en<\/td><td>Halo 3<br><span class="muted">4D5307E6 · disc<\/span><\/td><td>1\.4\.0-3-gabcdef<\/td>/);
+    const a1 = /<tr><td>Nintendo 3DS<br><span class="muted">a1<\/span><\/td>(.*?)<\/tr>/.exec(page)[1];
+    assert.match(a1, /<img src="\/admin\/drawings\/3ds\/a1\.png" alt="Drawing" loading="lazy"><\/a><span class="muted">25\.10\.2026, 20:12:00<\/span>/);
+    assert.match(a1, /value="drawing">Delete only the drawing/);
+    assert.doesNotMatch(a2, /<img|Delete only the drawing/);
+
+    assert.deepEqual(sections(await html('?server=127.0.0.1%3A8345')).map(line => line.split(' | ')[0]), ['Local Tour <span class="muted">#17</span> · So., 25.10.2026']);
+    const legacy = await html('?server=&event=hackertours%2F40c3');
+    assert.match(legacy, /<option value="" selected>legacy/);
+    assert.match(legacy, /<option value="hackertours\/39c3" selected>/, 'an event of another server falls back to the server\'s newest');
+    assert.match(legacy, /&lt;b&gt;Legacy&lt;\/b&gt; Tour/);
+    assert.doesNotMatch(legacy, /<b>Legacy/);
+    assert.equal(count(await html('?server=*&event=*')), 6);
+    assert.equal(count(await html('?server=*&event=hackertours%2F40c3')), 5);
+    assert.equal(count(await html('?platform=xbox')), 2);
+    assert.equal(count(await html('?platform=gba')), 0);
+    const beta = await html('?tour=18');
+    assert.equal(count(beta), 1);
+    assert.match(beta, /<option value="18" selected>#18 Tour Beta \(1\)<\/option>/);
+    assert.equal(count(await html('?tour=99')), 4, 'an unknown tour shows all');
+    assert.equal(count(await html('?server=unknown.example')), 4, 'an unknown server shows the newest');
+});
+
+test('the admin listing pages through a few thousand ratings', async t => {
+    // Faster than the API: the ratings are written straight into the service's database file.
+    const directory = mkdtempSync(`.test-data-${process.pid}-`);
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const databasePath = `${directory}/ratings.sqlite`;
+    const first = await adminFixture(t, { databasePath, drawingsPath: `${directory}/drawings` });
+    assert.equal((await first.post({ ...valid, id: 'seed', scope: 'tickets.example/hackertours/40c3' })).status, 201);
+    const db = new DatabaseSync(databasePath);
+    const statement = db.prepare(`INSERT INTO ratings (platform, id, time, session, organizer, event, scope, item_id, tour, lang, content, guide, duration, build, receivedAt)
+        VALUES ('switch', ?, ?, NULL, 'hackertours', '40c3', 'tickets.example/hackertours/40c3', ?, ?, 'de', ?, ?, 'perfect', 'b', ?)`);
+    db.exec('BEGIN');
+    for (let index = 0; index < 3000; index++) statement.run(`r${index}`, nowSeconds + index * 60, index % 7, `Tour ${index % 7}`, 1 + index % 5, 1 + index % 3, nowSeconds);
+    db.exec('COMMIT');
+    db.close();
+    const adminSession = (await login(first.base)).session;
+    const started = Date.now();
+    const page = await (await first.get('/admin', adminSession)).text();
+    assert.ok(Date.now() - started < 5000);
+    assert.match(page, /Page 1 of 31 · ratings 1–100 of 3001/);
+    assert.equal((page.match(/<tr><td>Nintendo Switch/g) || []).length, 100);
+    const last = await (await first.get('/admin?page=31', adminSession)).text();
+    assert.match(last, /Page 31 of 31 · ratings 3001–3001 of 3001/);
+    assert.match(await (await first.get('/admin?page=999', adminSession)).text(), /Page 31 of 31/);
+    // The overview links each group to its page.
+    assert.match(page, /href="\/admin\?server=tickets\.example&amp;event=hackertours%2F40c3&amp;platform=\*&amp;tour=\*&amp;page=31#g\d+"/);
+});
+
+test('the admin drawing route serves a rating\'s PNG to admins only', async t => {
+    const { post, put, base, get } = await adminFixture(t);
+    assert.equal((await post()).status, 201);
+    assert.equal((await put(valid.id, png(7, 7))).status, 201);
+    const { session } = await login(base);
+    const response = await get(`/admin/drawings/3ds/${valid.id}.png`, session);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'image/png');
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), png(7, 7));
+    for (const path of [`/admin/drawings/xbox/${valid.id}.png`, '/admin/drawings/3ds/unknown.png', `/admin/drawings/evil/${valid.id}.png`,
+        '/admin/drawings/3ds/..%2Fratings.png', '/admin/drawings/3ds/%ZZ.png']) {
+        assert.equal((await get(path, session)).status, 404, path);
+    }
+});
+
+test('admins delete a rating with its drawing, or only the drawing, with a CSRF token', async t => {
+    const directory = mkdtempSync(`.test-data-${process.pid}-`);
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const databasePath = `${directory}/ratings.sqlite`;
+    const { post, put, base, get, remove, drawingsPath } = await adminFixture(t, { databasePath, drawingsPath: `${directory}/drawings` });
+    for (const id of ['keep', 'drawing-only', 'gone']) {
+        assert.equal((await post({ ...valid, id })).status, 201);
+        assert.equal((await put(id)).status, 201);
+    }
+    const { session } = await login(base);
+    const other = (await login(base)).session;
+    const page = await (await get('/admin?platform=3ds', session)).text();
+    const csrf = csrfOf(page);
+    assert.match(csrf, /^[A-Za-z0-9_-]{43}$/);
+    const otherCsrf = csrfOf(await (await get('/admin', other)).text());
+    assert.notEqual(otherCsrf, csrf);
+    const form = { platform: '3ds', id: 'gone', what: 'rating', back: 'platform=3ds&page=1&evil=x' };
+    for (const [changes, headers] of [[{}, {}], [{ csrf: 'wrong' }, {}], [{ csrf: otherCsrf }, {}], [{ csrf }, { Origin: 'https://evil.example' }],
+        [{ csrf }, { 'Sec-Fetch-Site': 'cross-site' }]]) {
+        assert.equal((await remove(session, { ...form, ...changes }, headers)).status, 403, JSON.stringify({ changes, headers }));
+    }
+    assert.equal((await remove(session, { ...form, csrf }, { 'Content-Type': 'text/plain' })).status, 400);
+    assert.equal((await remove(session, { ...form, csrf, what: 'everything' })).status, 400);
+    assert.equal((await remove(session, { ...form, csrf, id: '../x' })).status, 400);
+    assert.equal((await remove(session, { ...form, csrf, id: 'unknown' })).status, 404);
+    assert.deepEqual(readdirSync(drawingsPath).sort(), ['3ds-drawing-only.png', '3ds-gone.png', '3ds-keep.png']);
+
+    const onlyDrawing = await remove(session, { ...form, id: 'drawing-only', what: 'drawing', csrf }, { Origin: 'https://ratings.test', 'Sec-Fetch-Site': 'same-origin' });
+    assert.equal(onlyDrawing.status, 303);
+    assert.equal(onlyDrawing.headers.get('location'), '/admin?platform=3ds&page=1');
+    const deleted = await remove(session, { ...form, csrf });
+    assert.equal(deleted.status, 303);
+    assert.deepEqual(readdirSync(drawingsPath).sort(), ['3ds-keep.png']);
+    const db = new DatabaseSync(databasePath, { readOnly: true });
+    t.after(() => db.close());
+    assert.deepEqual(db.prepare('SELECT id, drawingAt FROM ratings ORDER BY id').all().map(row => ({ ...row })),
+        [{ id: 'drawing-only', drawingAt: null }, { id: 'keep', drawingAt: nowSeconds }]);
+    const after = await (await get('/admin?platform=3ds', session)).text();
+    assert.doesNotMatch(after, />gone</);
+    assert.doesNotMatch(/<tr><td>Nintendo 3DS<br><span class="muted">drawing-only<\/span>.*?<\/tr>/.exec(after)[0], /<img/);
+    assert.equal((await get('/admin/drawings/3ds/drawing-only.png', session)).status, 404);
+    assert.equal((await get('/admin/drawings/3ds/keep.png', session)).status, 200);
 });

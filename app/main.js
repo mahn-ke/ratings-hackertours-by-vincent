@@ -6,9 +6,11 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { openapi } from './openapi.js';
+import { createAdmin } from './admin.js';
 
 // The tour ratings of the Hackertours consoles: after a tour a guest rates its content, its guide and its length, optionally with a
-// drawing. The ratings are for the team: there is no public read API. A rating carries no personal data, and no address is logged.
+// drawing. The ratings are for the team: there is no public read API, only the admin viewer at /admin (admin.js) behind the SSO
+// login. A rating carries no personal data, and no address is logged.
 
 export const idPattern = /^[A-Za-z0-9._-]{1,64}$/;
 const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -54,6 +56,11 @@ export function createApp({
         gba: process.env.OAUTH_CONSOLE_GBA_CLIENT_ID,
     },
     jwks,
+    // The admin viewer's confidential Keycloak client (the oauth_client module's secrets), its cookie key and its public URL.
+    oidcClientId = process.env.OAUTH_CLIENT_ID,
+    oidcClientSecret = process.env.OAUTH_CLIENT_SECRET,
+    sessionSecret = process.env.SESSION_SECRET,
+    appBaseUrl = process.env.APP_BASE_URL,
     now = () => Date.now(),
     rateLimit = 120,
 } = {}) {
@@ -95,6 +102,9 @@ export function createApp({
     const drawn = db.prepare('UPDATE ratings SET drawingAt = ? WHERE platform = ? AND id = ?');
     const seconds = () => Math.floor(now() / 1000);
     const buckets = new Map();
+    const admin = createAdmin({
+        db, drawingsPath, issuer, keys, clientId: oidcClientId, clientSecret: oidcClientSecret, sessionSecret, appBaseUrl, now,
+    });
 
     const send = (res, status, value, headers = {}) => {
         res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
@@ -196,6 +206,7 @@ export function createApp({
             if (req.method === 'POST' && url.pathname === '/api/ratings') return await submit(req, res);
             const drawing = /^\/api\/ratings\/([^/]+)\/drawing$/.exec(url.pathname);
             if (req.method === 'PUT' && drawing) return await draw(req, res, drawing[1]);
+            if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) return await admin(req, res, url);
             return send(res, 404, { error: 'Not found' });
         } catch (error) {
             console.error(error.message);

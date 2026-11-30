@@ -52,7 +52,7 @@ const authDescription = 'Keycloak RS256 access token with issuer, exp, iat, sub 
 
 export const openapi = {
     openapi: '3.0.3',
-    info: { title: 'Hackertours Tour Ratings API', version: '1.0.0', description: 'Tour ratings from the Nintendo 3DS, Xbox 360, Nintendo Switch and Game Boy Advance (through its link server). Write-only: the ratings are for the team, there is no public read API.' },
+    info: { title: 'Hackertours Tour Ratings API', version: '1.0.0', description: 'Tour ratings from the Nintendo 3DS, Xbox 360, Nintendo Switch and Game Boy Advance (through its link server). Write-only: the ratings are for the team, there is no public read API. Administrators read and delete them in the HTML viewer at /admin (Keycloak login, not part of this API).' },
     servers: [{ url: '/' }],
     components: { securitySchemes: { bearer: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } }, schemas: { Submission: submission, Rating: rating, Drawing: drawing } },
     paths: {
