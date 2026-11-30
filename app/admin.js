@@ -138,7 +138,7 @@ export function createAdmin({ db, drawingsPath, issuer, keys, clientId, clientSe
     const session = async req => enabled ? unseal(cookies(req).ratings_session, 'session') : null;
 
     const headers = extra => ({
-        'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
+        'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', 'X-Frame-Options': 'DENY',
         'Content-Security-Policy': 'default-src \'none\'; img-src \'self\'; style-src \'unsafe-inline\'; form-action \'self\'; frame-ancestors \'none\'; base-uri \'none\'',
         ...extra,
     });

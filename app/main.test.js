@@ -502,6 +502,9 @@ test('the admin listing filters by shop server, event, platform and tour, groupe
         const response = await get(`/admin${query}`, session);
         assert.equal(response.status, 200);
         assert.match(response.headers.get('content-security-policy'), /default-src 'none'/);
+        // same-origin: browsers then send the page's Origin with its forms (no-referrer made it "null", and every
+        // edit was refused as cross-site).
+        assert.equal(response.headers.get('referrer-policy'), 'same-origin');
         assert.equal(response.headers.get('cache-control'), 'no-store');
         return response.text();
     };
