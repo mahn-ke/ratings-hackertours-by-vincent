@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, 
 import { generateKeyPair, exportJWK, createLocalJWKSet, SignJWT } from 'jose';
 import { DatabaseSync } from 'node:sqlite';
 import { createApp } from './main.js';
+import { berlinTime, createTourTimes, parseDateRange, scopeBase, singleEventStarts } from './tours.js';
 
 const nowSeconds = 1792956000;
 const { privateKey, publicKey } = await generateKeyPair('RS256');
@@ -54,10 +55,25 @@ const valid = {
 };
 const png = (...extra) => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, ...extra]);
 
+// A fake pretix: the 40c3 series of tickets.hamburg.ccc.de has tour 17 on two dates; nothing else is a shop.
+const shopRequests = [];
+const shop = {
+    'https://tickets.hamburg.ccc.de/hackertours/40c3/widget/product_list?style=list&lang=en': {
+        name: 'Hackertours', has_more_events: false,
+        events: [{ subevent: 1, date_range: 'Sun, Oct. 25, 2026 18:00 – 20:00' }, { subevent: 2, date_range: 'Mon, Oct. 26, 2026 18:00 – 20:00' }],
+    },
+    'https://tickets.hamburg.ccc.de/hackertours/40c3/1/widget/product_list?lang=en': { items_by_category: [{ name: null, items: [{ id: 17, name: 'Tour Alpha' }] }] },
+    'https://tickets.hamburg.ccc.de/hackertours/40c3/2/widget/product_list?lang=en': { items_by_category: [{ name: null, items: [{ id: 17, name: 'Tour Alpha' }] }] },
+};
+const shopFetch = async url => {
+    shopRequests.push(url);
+    return Object.hasOwn(shop, url) ? Response.json(shop[url]) : new Response('Not found', { status: 404 });
+};
+
 async function fixture(t, options = {}) {
     const directory = mkdtempSync(`.test-data-${process.pid}-`);
     const drawingsPath = `${directory}/drawings`;
-    const server = createApp({ databasePath: ':memory:', drawingsPath, issuer, clients, jwks, now: () => nowSeconds * 1000, ...options });
+    const server = createApp({ databasePath: ':memory:', drawingsPath, issuer, clients, jwks, now: () => nowSeconds * 1000, shopFetch, ...options });
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     t.after(async () => {
@@ -504,7 +520,7 @@ test('the admin login uses PKCE, state and nonce, and verifies the id_token and 
     assert.doesNotMatch(cookieOf(local.callback, 'ratings_session'), /Secure/);
 });
 
-test('the admin listing filters by shop server, event, platform and tour, grouped by tour and Berlin day with averages', async t => {
+test('the admin listing filters by shop server, event, platform and tour, sorted by the tour\'s start from the shop, coloured', async t => {
     let clock = nowSeconds * 1000 - 600000;
     const { post, put, get, base } = await adminFixture(t, { now: () => clock });
     const hamburg = 'tickets.hamburg.ccc.de/hackertours/40c3';
@@ -532,33 +548,55 @@ test('the admin listing filters by shop server, event, platform and tour, groupe
         return response.text();
     };
     const count = page => Number(/<p class="muted">(\d+) ratings · times in Europe\/Berlin/.exec(page)[1]);
-    const sections = page => [...page.matchAll(/<section id="g\d+" class="card mb-4"><div class="card-header"><h2>(.*?)<\/h2><p class="muted">(.*?)<\/p><\/div>/g)].map(match => `${match[1]} | ${match[2]}`);
+    // A rating's row: tour start, tour, submitted, content, guide, duration.
+    const rows = page => [...page.matchAll(/<tr data-detail="d\d+"[^>]*>(.*?)<\/tr>/g)].map(match => [...match[1].matchAll(/<td[^>]*>(.*?)<\/td>/g)]
+        .map(cell => cell[1].replace(/<[^>]*>/g, '').trim()).join(' | '));
+    const detail = (page, id) => [...page.matchAll(/<tr class="detail" id="d\d+" hidden><td colspan="6">(.*?)<\/dl><\/td><\/tr>/g)]
+        .map(match => match[1]).find(html => html.includes(`<span class="muted">${id}</span></dd>`));
 
-    // Without filters: the newest shop server and its newest event.
+    // Without filters: the newest shop server and its newest event, by the tour's start (from the shop), then the submit time.
     const page = await html('');
     assert.match(page, /<option value="tickets.hamburg.ccc.de" selected>tickets.hamburg.ccc.de \(4\)<\/option>/);
     assert.match(page, /<option value="127.0.0.1:8345">127.0.0.1:8345 \(1\)<\/option>/);
     assert.match(page, /<option value="">legacy \(no scope\) \(1\)<\/option>/);
     assert.match(page, /<option value="hackertours\/40c3" selected>/);
     assert.equal(count(page), 4);
-    assert.deepEqual(sections(page), [
-        'Tour Alpha <span class="muted">#17</span> · So., 25.10.2026 | tickets.hamburg.ccc.de · hackertours/40c3 · 2 ratings · content Ø 4.0 · guide Ø 3.0',
-        'Tour Alpha <span class="muted">#17</span> · Mo., 26.10.2026 | tickets.hamburg.ccc.de · hackertours/40c3 · 1 ratings · content Ø – · guide Ø 1.0',
-        'Tour Beta <span class="muted">#18</span> · So., 25.10.2026 | tickets.hamburg.ccc.de · hackertours/40c3 · 1 ratings · content Ø 2.0 · guide Ø 4.0',
+    // a3 was rated after midnight in Berlin: still the tour of the 25th, the latest start before it. Tour 18 is not in the shop.
+    assert.deepEqual(rows(page), [
+        '25.10.2026, 18:00 | Tour Alpha #17 | 25.10.2026, 19:20 | 5 | 4 | perfect',
+        '25.10.2026, 18:00 | Tour Alpha #17 | 25.10.2026, 20:20 | 3 | 2 | too long',
+        '25.10.2026, 18:00 | Tour Alpha #17 | 26.10.2026, 00:20 | skipped | 1 | skipped',
+        '– | Tour Beta #18 | 25.10.2026, 20:20 | 2 | 4 | perfect',
     ]);
-    assert.match(page, /way too short 0 · too short 0 · perfect 1 · too long 1 · way too long 0<\/span>/);
-    assert.match(page, /way too short 0 · too short 0 · perfect 0 · too long 0 · way too long 0 · skipped 1<\/span>/);
-    assert.doesNotMatch(page, /Local Tour|Legacy/);
-    // A rating's details: platform, console time and receive time in Berlin, faces, duration, language, game, build, drawing.
-    const a2 = /<tr><td>Xbox 360<br><span class="muted">a2<\/span><\/td>(.*?)<\/tr>/.exec(page)[1];
-    assert.match(a2, /<td class="nowrap">25\.10\.2026, 20:20:00<\/td><td class="nowrap">25\.10\.2026, 20:12:00<\/td>/);
-    assert.match(a2, /😐<\/span> 3<\/td><td class="nowrap"><span class="face">🙁<\/span> 2<\/td><td>too long<\/td><td>en<\/td><td>Halo 3<br><span class="muted">4D5307E6 · disc<\/span><\/td><td>1\.4\.0-3-gabcdef<\/td>/);
-    const a1 = /<tr><td>Nintendo 3DS<br><span class="muted">a1<\/span><\/td>(.*?)<\/tr>/.exec(page)[1];
+    // The ratings are coloured from red (1, way too short or long) over yellow (3, too short or long) to green (5, perfect).
+    assert.match(page, /<span class="rate" style="--hue:120">5<\/span><\/td><td class="num"><span class="rate" style="--hue:90">4<\/span><\/td><td class="nowrap"><span class="rate" style="--hue:120">perfect<\/span>/);
+    assert.match(page, /<span class="rate" style="--hue:60">too long<\/span>/);
+    assert.match(page, /<span class="rate" style="--hue:0">1<\/span>/);
+    // A rating's details: platform, game, drawing, submit and receive time in Berlin, language, build, shop and delete form.
+    const a2 = detail(page, 'a2');
+    assert.match(a2, /<dt>Platform<\/dt><dd>Xbox 360 <span class="muted">a2<\/span><\/dd>/);
+    assert.match(a2, /<dt>Favourite game<\/dt><dd>Halo 3 <span class="muted">4D5307E6 · disc<\/span><\/dd>/);
+    assert.match(a2, /<dt>Submitted<\/dt><dd>25\.10\.2026, 20:20:00<\/dd><dt>Received<\/dt><dd>25\.10\.2026, 20:12:00<\/dd><dt>Language<\/dt><dd>en<\/dd><dt>Build<\/dt><dd>1\.4\.0-3-gabcdef<\/dd>/);
+    const a1 = detail(page, 'a1');
     assert.match(a1, /<img src="\/admin\/drawings\/3ds\/a1\.png" alt="Drawing" loading="lazy"><\/a><span class="muted">25\.10\.2026, 20:12:00<\/span>/);
     assert.match(a1, /value="drawing">Delete only the drawing/);
     assert.doesNotMatch(a2, /<img|Delete only the drawing/);
+    // Only the shop of a scope by an https name is read, never the local one.
+    assert.ok(shopRequests.length && shopRequests.every(url => url.startsWith('https://tickets.hamburg.ccc.de/')), shopRequests.join(' '));
 
-    assert.deepEqual(sections(await html('?server=127.0.0.1%3A8345')).map(line => line.split(' | ')[0]), ['Local Tour <span class="muted">#17</span> · So., 25.10.2026']);
+    // Sorting: a heading adds its column, a second click turns it around, the × removes it; the order is kept by the filters.
+    const sorted = await html('?sort=-content,tour');
+    assert.deepEqual(rows(sorted).map(row => row.split(' | ').slice(1, 4).join(' | ')),
+        ['Tour Alpha #17 | 25.10.2026, 19:20 | 5', 'Tour Alpha #17 | 25.10.2026, 20:20 | 3', 'Tour Beta #18 | 25.10.2026, 20:20 | 2', 'Tour Alpha #17 | 26.10.2026, 00:20 | skipped']);
+    assert.match(sorted, /<th class="sorted"><a class="sort" href="[^"]*sort=content%2Ctour">Content ▼<\/a> <span class="badge text-bg-primary" title="Sort position">1<\/span><a class="unsort" href="[^"]*sort=tour"/);
+    assert.match(sorted, /<th><a class="sort" href="[^"]*sort=-content%2Ctour%2Cduration">Duration<\/a><\/th>/);
+    assert.match(sorted, /<input type="hidden" name="sort" value="-content,tour">/);
+    assert.deepEqual(rows(await html('?sort=-start,submitted')).map(row => row.split(' | ')[2]), ['25.10.2026, 19:20', '25.10.2026, 20:20', '26.10.2026, 00:20', '25.10.2026, 20:20'],
+        'unknown starts stay last');
+    assert.equal(rows(await html('?sort=bogus,,-')).length, 4);
+
+    const section = page => rows(page).map(row => row.split(' | ')[1]);
+    assert.deepEqual(section(await html('?server=127.0.0.1%3A8345')), ['Local Tour #17']);
     const legacy = await html('?server=&event=hackertours%2F40c3');
     assert.match(legacy, /<option value="" selected>legacy/);
     assert.match(legacy, /<option value="hackertours\/39c3" selected>/, 'an event of another server falls back to the server\'s newest');
@@ -594,12 +632,12 @@ test('the admin listing pages through a few thousand ratings', async t => {
     const page = await (await first.get('/admin', adminSession)).text();
     assert.ok(Date.now() - started < 5000);
     assert.match(page, /Page 1 of 31 · ratings 1–100 of 3001/);
-    assert.equal((page.match(/<tr><td>Nintendo Switch/g) || []).length, 100);
+    assert.equal((page.match(/<tr data-detail=/g) || []).length, 100);
     const last = await (await first.get('/admin?page=31', adminSession)).text();
     assert.match(last, /Page 31 of 31 · ratings 3001–3001 of 3001/);
     assert.match(await (await first.get('/admin?page=999', adminSession)).text(), /Page 31 of 31/);
-    // The overview links each group to its page.
-    assert.match(page, /href="\/admin\?server=tickets\.example&amp;event=hackertours%2F40c3&amp;platform=\*&amp;tour=\*&amp;page=31#g\d+"/);
+    // The pager keeps the filters and the order.
+    assert.match(page, /href="\/admin\?server=tickets\.example&amp;event=hackertours%2F40c3&amp;platform=\*&amp;tour=\*&amp;sort=start&amp;page=2"/);
 });
 
 test('the admin drawing route serves a rating\'s PNG to admins only', async t => {
@@ -658,7 +696,40 @@ test('admins delete a rating with its drawing, or only the drawing, with a CSRF 
         [{ id: 'drawing-only', drawingAt: null }, { id: 'keep', drawingAt: nowSeconds }]);
     const after = await (await get('/admin?platform=3ds', session)).text();
     assert.doesNotMatch(after, />gone</);
-    assert.doesNotMatch(/<tr><td>Nintendo 3DS<br><span class="muted">drawing-only<\/span>.*?<\/tr>/.exec(after)[0], /<img/);
+    assert.doesNotMatch(/<dd>Nintendo 3DS <span class="muted">drawing-only<\/span>.*?<\/dl>/.exec(after)[0], /<img/);
     assert.equal((await get('/admin/drawings/3ds/drawing-only.png', session)).status, 404);
     assert.equal((await get('/admin/drawings/3ds/keep.png', session)).status, 200);
+});
+
+test('tour start times come from the shop: series dates, single-event days and times, Berlin time', async () => {
+    assert.equal(berlinTime(2026, 12, 27, 16, 30), Date.UTC(2026, 11, 27, 15, 30) / 1000);
+    assert.equal(berlinTime(2026, 7, 1, 9, 5), Date.UTC(2026, 6, 1, 7, 5) / 1000);
+    assert.equal(parseDateRange('Sun, Dec. 27, 2026 16:30 – 19:00'), berlinTime(2026, 12, 27, 16, 30));
+    assert.equal(parseDateRange('Tuesday, Sept. 1, 2026 9:05'), berlinTime(2026, 9, 1, 9, 5));
+    assert.equal(parseDateRange('Dec. 27 – 30, 2026'), null);
+    const single = singleEventStarts({ items_by_category: [
+        { name: null, description: '', items: [{ id: 32, name: 'Donation' }] },
+        { name: 'Day 1', description: '<p>Tours on Day 1 (27.12.2026)</p>', items: [{ id: 1, name: 'Day 1: 11:30 – European XFEL' }, { id: 2, name: 'Day 1: Free walk' }] },
+        { name: 'Day 2', description: '<p>No date</p>', items: [{ id: 3, name: 'Day 2: 10:00 – Tour' }] },
+    ] });
+    assert.deepEqual([...single], [[1, [berlinTime(2026, 12, 27, 11, 30)]]]);
+    assert.equal(scopeBase('tickets.hamburg.ccc.de/hackertours/40c3'), 'https://tickets.hamburg.ccc.de/hackertours/40c3');
+    for (const scope of ['127.0.0.1:8345/hackertours/40c3', 'localhost/a/b', 'shop.local/a/b', 'tickets.example:8443/a/b', '10.0.0.1/a/b']) assert.equal(scopeBase(scope), null, scope);
+
+    let clock = 0, calls = 0;
+    const times = createTourTimes({ now: () => clock, fetch: async url => { calls++; return shopFetch(url); } });
+    const starts = await times.startsOf('tickets.hamburg.ccc.de/hackertours/40c3');
+    const [first, second] = [berlinTime(2026, 10, 25, 18, 0), berlinTime(2026, 10, 26, 18, 0)];
+    assert.deepEqual(starts.get(17), [first, second]);
+    assert.equal(times.startOf(starts, { item_id: 17, time: second + 3600 }), second);
+    assert.equal(times.startOf(starts, { item_id: 17, time: second - 3600 }), first);
+    assert.equal(times.startOf(starts, { item_id: 17, time: second - 600 }), second, 'a console clock a little ahead');
+    assert.equal(times.startOf(starts, { item_id: 17, time: first - 86400 }), first);
+    assert.equal(times.startOf(starts, { item_id: 99, time: first }), null);
+    await times.startsOf('tickets.hamburg.ccc.de/hackertours/40c3');
+    assert.equal(calls, 3, 'cached');
+    clock += 16 * 60 * 1000;
+    await times.startsOf('tickets.hamburg.ccc.de/hackertours/40c3');
+    assert.equal(calls, 6, 'read again after 15 minutes');
+    assert.deepEqual([...await times.startsOf('tickets.unknown.example/a/b')], []);
 });

@@ -92,11 +92,20 @@ login button, or "not authorised" after logging in; the drawing and delete route
 - **Filters:** the shop server (the scope's `host[:port][/prefix]`, or "legacy (no scope)" for ratings without one), the event
   (`organizer/event`), the platform and the tour (`item_id`). Without a choice the page shows the newest server and its newest
   event.
-- **List:** the ratings grouped by tour and day (Europe/Berlin), an overview table of the groups with their number of
-  ratings, content and guide averages and duration distribution, then the ratings themselves, 100 per page: platform and id,
-  the console's `time` and the server's `receivedAt` (Europe/Berlin), the content and guide faces, the duration, the language,
-  the favourite game (`game_name`, `game_title_id`, `game_type` of the Xbox 360 and the GBA), the build, and the drawing with
-  its `drawingAt`.
+- **List:** one table of the ratings, 100 per page: the tour's start, the tour, when the rating was submitted (the console's
+  `time`), and its content, guide and duration, coloured from green (5, perfect) over yellow (3, too short or too long) to red (1,
+  way too short or way too long). Clicking a row opens its details: platform and id, the favourite game (`game_name`,
+  `game_title_id`, `game_type` of the Xbox 360 and the GBA), the drawing with its `drawingAt`, the server's `receivedAt`, the
+  language, the build, the shop and the delete form. Times are Europe/Berlin.
+- **Sorting:** clicking a column heading adds it to the order (ascending: earliest, A–Z, worst first), clicking it again turns it
+  around; each sorted column shows its position and an × that removes it. Unknown values stay last. The order is the `sort`
+  parameter (`start,-content`, by default `start`) and is kept by the filters, the pages and deleting.
+- **Tour start:** a rating has no start time, so the viewer reads the public pretix widget of its scope
+  (`https://{scope}/widget/product_list`, cached for 15 minutes, 2 after a failure) like the consoles' tour list: a single event's
+  day from the category description ("(27.12.2026)") and time from the product name ("Day 1: 12:25 – …"), a series' dates from
+  their `date_range` with each date's products. In a series every date of a tour is the same product, so a rating gets the latest
+  start of its `item_id` at or before its `time` (plus 30 minutes for a console's clock). Only https scopes by host name are read
+  (no addresses, ports, `localhost`, `.local` or `.internal`); without the shop the start is "–".
 - **Drawings:** `GET /admin/drawings/{platform}/{id}.png`, admins only, `Cache-Control: private, no-store`.
 - **Delete:** `POST /admin/delete` (a form behind a "Delete…" disclosure of each rating) deletes a rating with its drawing, or
   only the drawing. It needs the session's CSRF token, refuses another `Origin` and cross-site `Sec-Fetch-Site`, and logs the

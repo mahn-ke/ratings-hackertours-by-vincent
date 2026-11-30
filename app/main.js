@@ -7,6 +7,7 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, wri
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { openapi } from './openapi.js';
 import { createAdmin } from './admin.js';
+import { createTourTimes } from './tours.js';
 
 // The tour ratings of the Hackertours consoles: after a tour a guest rates its content, its guide and its length, optionally with a
 // drawing. The ratings are for the team: there is no public read API, only the admin viewer at /admin (admin.js) behind the SSO
@@ -63,6 +64,7 @@ export function createApp({
     appBaseUrl = process.env.APP_BASE_URL,
     now = () => Date.now(),
     rateLimit = 120,
+    shopFetch = globalThis.fetch,
 } = {}) {
     const platforms = new Map();
     for (const [platform, clientId] of Object.entries(clients)) {
@@ -104,6 +106,7 @@ export function createApp({
     const buckets = new Map();
     const admin = createAdmin({
         db, drawingsPath, issuer, keys, clientId: oidcClientId, clientSecret: oidcClientSecret, sessionSecret, appBaseUrl, now,
+        tourTimes: createTourTimes({ fetch: shopFetch, now }),
     });
 
     const send = (res, status, value, headers = {}) => {

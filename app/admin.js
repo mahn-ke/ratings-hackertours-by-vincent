@@ -11,7 +11,6 @@ import { EncryptJWT, jwtDecrypt, jwtVerify } from 'jose';
 const platformNames = { xbox: 'Xbox 360', gba: 'Game Boy Advance', '3ds': 'Nintendo 3DS', switch: 'Nintendo Switch' };
 const durations = ['way_too_short', 'too_short', 'perfect', 'too_long', 'way_too_long'];
 const durationLabels = { way_too_short: 'way too short', too_short: 'too short', perfect: 'perfect', too_long: 'too long', way_too_long: 'way too long' };
-const faces = [null, '😠', '🙁', '😐', '🙂', '😄'];
 const idPattern = /^[A-Za-z0-9._-]{1,64}$/;
 const adminRole = { client: 'realm-management', role: 'manage-users' };
 export const pageSize = 100;
@@ -22,16 +21,38 @@ const all = '*';
 const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', '\'': '&#39;' })[c]);
 const zone = { timeZone: 'Europe/Berlin' };
 const berlin = new Intl.DateTimeFormat('de-DE', { ...zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
-const dayKey = new Intl.DateTimeFormat('en-CA', { ...zone, year: 'numeric', month: '2-digit', day: '2-digit' });
-const dayLabel = new Intl.DateTimeFormat('de-DE', { ...zone, weekday: 'short', year: 'numeric', month: '2-digit', day: '2-digit' });
 const when = seconds => seconds == null ? '–' : berlin.format(new Date(seconds * 1000));
 const random = () => randomBytes(32).toString('base64url');
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 // The shop server of a scope host[:port][/prefix]/organizer/event; "" is the legacy scope of ratings without one.
 export const serverOf = scope => scope === '' ? '' : scope.split('/').slice(0, -2).join('/');
 const serverName = server => server === '' ? 'legacy (no scope)' : server;
-const average = (sum, count) => count ? (sum / count).toFixed(1) : '–';
-const face = value => value == null ? '<span class="muted">skipped</span>' : `<span class="face">${faces[value]}</span> ${value}`;
+const skipped = '<span class="muted">skipped</span>';
+// A rating's colour on one scale: 5 (or a perfect duration) green, 3 (or too short/long) yellow, 1 (or way too short/long) red.
+const durationScore = { way_too_short: 1, too_short: 3, perfect: 5, too_long: 3, way_too_long: 1 };
+const rated = (score, text) => score == null ? skipped : `<span class="rate" style="--hue:${(score - 1) * 30}">${escape(text)}</span>`;
+// The sortable columns: their heading and the key a rating is sorted by (ascending: earliest, A–Z, worst first; unknown is always
+// last). "start" is the tour's start (from the shop), "submitted" the console's time of the rating.
+const columns = {
+    start: { label: 'Tour start', key: row => row.start },
+    tour: { label: 'Tour', key: row => row.tour.toLocaleLowerCase('de') },
+    submitted: { label: 'Submitted', key: row => row.time },
+    content: { label: 'Content', key: row => row.content },
+    guide: { label: 'Guide', key: row => row.guide },
+    duration: { label: 'Duration', key: row => durationScore[row.duration] },
+};
+const defaultSort = 'start';
+// The order of a `sort` parameter: known columns, each once, "-" before a column for descending. Without one: the tour's start.
+export const parseSort = value => {
+    const order = [];
+    for (const part of (value ?? defaultSort).split(',')) {
+        const descending = part.startsWith('-'), column = descending ? part.slice(1) : part;
+        if (Object.hasOwn(columns, column) && !order.some(entry => entry.column === column)) order.push({ column, descending });
+    }
+    return order;
+};
+const formatSort = order => order.map(({ column, descending }) => `${descending ? '-' : ''}${column}`).join(',');
+const compareKeys = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
 // The pages use halfmoon's stylesheet (Bootstrap 5 class names) from jsDelivr, pinned by version and Subresource Integrity;
 // the CSP allows exactly this file. A nonce'd script follows the system's light or dark mode.
@@ -39,14 +60,19 @@ export const halfmoon = {
     href: 'https://cdn.jsdelivr.net/npm/halfmoon@2.0.2/css/halfmoon.min.css',
     integrity: 'sha384-Bt0PtZJL5yeBw7U6csMk6IfpylhusPj+U0rgP3I6bC2dxEP8c14sI8ElG/ydLier',
 };
-const themeScript = `const m=matchMedia('(prefers-color-scheme: dark)'),t=()=>document.documentElement.dataset.bsTheme=m.matches?'dark':'light';t();m.addEventListener('change',t);`;
+// It also opens and closes a rating's detail row when its row is clicked (or focused and Enter or Space is pressed).
+const themeScript = `const m=matchMedia('(prefers-color-scheme: dark)'),t=()=>document.documentElement.dataset.bsTheme=m.matches?'dark':'light';t();m.addEventListener('change',t);`
+    + `const o=r=>{const d=document.getElementById(r.dataset.detail);d.hidden=!d.hidden;r.setAttribute('aria-expanded',String(!d.hidden))};`
+    + `document.addEventListener('click',e=>{const r=e.target.closest('tr[data-detail]');if(r)o(r)});`
+    + `document.addEventListener('keydown',e=>{const r=e.target.closest?.('tr[data-detail]');if(r&&(e.key==='Enter'||e.key===' ')){e.preventDefault();o(r)}});`;
 const css = `
 .container-fluid { max-width: 1400px; } .muted { color: var(--bs-secondary-color); } .narrow { max-width: 420px; margin-top: 10vh; }
 main h2 { font-size: 1rem; margin: 0 0 2px; } .card-header p.muted { margin: 0; font-size: .875em; }
 .table th { font-size: .8125rem; color: var(--bs-secondary-color); font-weight: 600; white-space: nowrap; } td.num { text-align: right; white-space: nowrap; }
-.face { font-size: 18px; } .nowrap { white-space: nowrap; }
-.bar { display: flex; width: 160px; height: 10px; border-radius: 3px; overflow: hidden; background: var(--bs-border-color); margin-top: 3px; }
-.bar span { display: block; height: 100%; } .d0 { background: #d64545; } .d1 { background: #e8a33d; } .d2 { background: #3a9d5d; } .d3 { background: #3d8be8; } .d4 { background: #7d4ad6; }
+.rate { font-weight: 600; color: hsl(var(--hue) 85% 36%); } [data-bs-theme="dark"] .rate { color: hsl(var(--hue) 80% 62%); } .nowrap { white-space: nowrap; }
+tr[data-detail] { cursor: pointer; } th a.sort { color: inherit; text-decoration: none; } th a.sort:hover { text-decoration: underline; }
+th.sorted { color: var(--bs-body-color); } th .badge { font-size: .7rem; } th a.unsort { color: var(--bs-secondary-color); text-decoration: none; margin-left: 4px; font-size: 1rem; } th a.unsort:hover { color: var(--bs-danger); } tr.detail > td { background: var(--bs-tertiary-bg); } dl.detail { display: grid; grid-template-columns: max-content 1fr; gap: 2px 16px; margin: 0; }
+dl.detail dt { font-weight: 600; color: var(--bs-secondary-color); } dl.detail dd { margin: 0; }
 .drawing img { display: block; max-width: 160px; max-height: 120px; background: #fff; border: 1px solid var(--bs-border-color); border-radius: 4px; image-rendering: pixelated; }
 details summary { cursor: pointer; color: var(--bs-danger-text-emphasis); white-space: nowrap; } details form { display: flex; flex-direction: column; align-items: start; gap: 4px; margin-top: 4px; }
 `;
@@ -57,31 +83,7 @@ const page = (title, body, nonce) => `<!doctype html><html lang="en" data-bs-the
     + `<body><nav class="navbar bg-body-tertiary border-bottom mb-3"><div class="container-fluid flex-wrap gap-2"><span class="navbar-brand">Hackertours ratings</span>`
     + `${body.user ?? ''}</div></nav><main class="container-fluid pb-4">${body.main}</main></body></html>`;
 
-function durationCell(counts, skipped) {
-    const total = durations.reduce((sum, d) => sum + counts[d], 0);
-    const text = durations.map(d => `${durationLabels[d]} ${counts[d]}`).join(' · ') + (skipped ? ` · skipped ${skipped}` : '');
-    const bar = total ? `<div class="bar" title="${escape(text)}">${durations.map((d, i) => counts[d]
-        ? `<span class="d${i}" style="width:${(100 * counts[d] / total).toFixed(2)}%"></span>` : '').join('')}</div>` : '';
-    return `<span class="muted">${escape(text)}</span>${bar}`;
-}
-
-function newStats() {
-    return { count: 0, content: 0, contentCount: 0, guide: 0, guideCount: 0, skipped: 0, durations: Object.fromEntries(durations.map(d => [d, 0])) };
-}
-
-function addStats(stats, row) {
-    stats.count++;
-    if (row.content != null) { stats.content += row.content; stats.contentCount++; }
-    if (row.guide != null) { stats.guide += row.guide; stats.guideCount++; }
-    if (row.duration == null) stats.skipped++; else stats.durations[row.duration]++;
-}
-
-const statsCells = stats => `<td class="num">${stats.count}</td>`
-    + `<td class="num">${average(stats.content, stats.contentCount)} <span class="muted">(${stats.contentCount})</span></td>`
-    + `<td class="num">${average(stats.guide, stats.guideCount)} <span class="muted">(${stats.guideCount})</span></td>`
-    + `<td>${durationCell(stats.durations, stats.skipped)}</td>`;
-
-export function createAdmin({ db, drawingsPath, issuer, keys, clientId, clientSecret, sessionSecret, appBaseUrl, now }) {
+export function createAdmin({ db, drawingsPath, issuer, keys, clientId, clientSecret, sessionSecret, appBaseUrl, now, tourTimes }) {
     const missing = Object.entries({ OAUTH_CLIENT_ID: clientId, OAUTH_CLIENT_SECRET: clientSecret, SESSION_SECRET: sessionSecret, APP_BASE_URL: appBaseUrl })
         .filter(([, value]) => !value).map(([name]) => name);
     // Off without any of the four settings; with only some of them, or unusable ones, off with a warning (never with their values).
@@ -271,33 +273,32 @@ export function createAdmin({ db, drawingsPath, issuer, keys, clientId, clientSe
 
     const viewer = async (res, url, user) => {
         const state = filters(url.searchParams);
-        const order = 'ORDER BY scope, organizer, event, item_id, time, platform, id';
-        // The light columns of every matching rating give the groups and their averages; only one page is read in full.
-        const light = db.prepare(`SELECT scope, organizer, event, item_id, tour, time, content, guide, duration FROM ratings ${state.clause} ${order}`).all(...state.args);
-        const groups = [], groupOf = [], total = newStats();
-        for (const [index, row] of light.entries()) {
-            const key = `${row.scope}\0${row.organizer}\0${row.event}\0${row.item_id}\0${dayKey.format(new Date(row.time * 1000))}`;
-            let group = groups.at(-1);
-            if (group?.key !== key) {
-                group = { key, index: groups.length, start: index, row, stats: newStats() };
-                groups.push(group);
+        // Every matching rating is sorted here (the Berlin day and time of day are no SQL columns); ties keep the time order.
+        const order = parseSort(url.searchParams.get('sort'));
+        const sort = formatSort(order);
+        const found = db.prepare(`SELECT * FROM ratings ${state.clause} ORDER BY time, platform, id`).all(...state.args);
+        const shops = new Map(await Promise.all([...new Set(found.map(row => row.scope))].map(async scope => [scope, await tourTimes.startsOf(scope)])));
+        for (const row of found) row.start = tourTimes.startOf(shops.get(row.scope), row);
+        const matching = found.map((row, index) => ({ row, index, keys: order.map(({ column }) => columns[column].key(row)) }));
+        matching.sort((a, b) => {
+            for (const [i, { descending }] of order.entries()) {
+                const [x, y] = [a.keys[i], b.keys[i]];
+                if (x == null || y == null) { if ((x == null) !== (y == null)) return x == null ? 1 : -1; continue; }
+                const result = compareKeys(x, y);
+                if (result) return descending ? -result : result;
             }
-            addStats(group.stats, row);
-            addStats(total, row);
-            groupOf.push(group);
-        }
-        const pages = Math.max(1, Math.ceil(light.length / pageSize));
+            return a.index - b.index;
+        });
+        const total = matching.length;
+        const pages = Math.max(1, Math.ceil(total / pageSize));
         const pageNumber = Math.min(pages, Math.max(1, Number.parseInt(url.searchParams.get('page'), 10) || 1));
-        const rows = db.prepare(`SELECT * FROM ratings ${state.clause} ${order} LIMIT ? OFFSET ?`).all(...state.args, pageSize, (pageNumber - 1) * pageSize);
-        const params = { server: state.server, event: state.event, platform: state.platform, tour: String(state.tour) };
+        const rows = matching.slice((pageNumber - 1) * pageSize, pageNumber * pageSize).map(entry => entry.row);
+        const params = { server: state.server, event: state.event, platform: state.platform, tour: String(state.tour), sort };
         const link = (changes = {}) => `/admin?${new URLSearchParams({ ...params, ...changes })}`;
         const back = new URLSearchParams({ ...params, page: String(pageNumber) }).toString();
         const option = (value, label, selected) => `<option value="${escape(value)}"${value === selected ? ' selected' : ''}>${escape(label)}</option>`;
         const select = (name, label, options) => `<div class="col-12 col-sm-6 col-lg"><label class="form-label small mb-1" for="${name}">${label}</label>`
             + `<select name="${name}" id="${name}" class="form-select">${options.join('')}</select></div>`;
-        const groupTitle = group => `${escape(group.row.tour)} <span class="muted">#${group.row.item_id}</span>`;
-        const groupDay = group => escape(dayLabel.format(new Date(group.row.time * 1000)));
-        const groupScope = group => `${escape(serverName(serverOf(group.row.scope)))} · ${escape(group.row.organizer)}/${escape(group.row.event)}`;
 
         const form = `<form class="row g-2 align-items-end mb-3" method="get" action="/admin">`
             + select('server', 'Shop server', [option(all, 'all servers', state.server),
@@ -308,54 +309,60 @@ export function createAdmin({ db, drawingsPath, issuer, keys, clientId, clientSe
                 ...Object.entries(platformNames).map(([platform, name]) => option(platform, name, state.platform))])
             + select('tour', 'Tour', [option(all, 'all tours', String(state.tour)),
                 ...[...state.tours].sort((a, b) => a[0] - b[0]).map(([id, { title, count }]) => option(String(id), `#${id} ${title} (${count})`, String(state.tour)))])
+            + `<input type="hidden" name="sort" value="${escape(sort)}">`
             + '<div class="col-auto"><button type="submit" class="btn btn-primary">Show</button></div></form>';
 
-        const summary = `<div class="card mb-4"><div class="table-responsive"><table class="table table-hover align-middle mb-0"><thead><tr><th>Tour</th><th>Day (Europe/Berlin)</th><th>Shop</th><th>Ratings</th><th>Content Ø</th><th>Guide Ø</th><th>Duration</th></tr></thead><tbody>`
-            + groups.map(group => `<tr><td><a href="${escape(link({ page: String(Math.floor(group.start / pageSize) + 1) }))}#g${group.index}">${groupTitle(group)}</a></td>`
-                + `<td class="nowrap">${groupDay(group)}</td><td class="muted">${groupScope(group)}</td>${statsCells(group.stats)}</tr>`).join('')
-            + (groups.length ? `<tr><th colspan="3">All ${groups.length} groups</th>${statsCells(total)}</tr>` : '<tr><td colspan="7" class="muted">No ratings for these filters.</td></tr>')
-            + '</tbody></table></div></div>';
+        // A heading adds its column to the order (ascending), or turns it around; the × takes it out of the order.
+        const heading = column => {
+            const position = order.findIndex(entry => entry.column === column);
+            const entry = order[position];
+            const toggled = entry ? order.map(item => item === entry ? { column, descending: !item.descending } : item) : [...order, { column, descending: false }];
+            const label = `<a class="sort" href="${escape(link({ sort: formatSort(toggled) }))}">${columns[column].label}${entry ? (entry.descending ? ' ▼' : ' ▲') : ''}</a>`;
+            if (!entry) return `<th>${label}</th>`;
+            return `<th class="sorted">${label} <span class="badge text-bg-primary" title="Sort position">${position + 1}</span>`
+                + `<a class="unsort" href="${escape(link({ sort: formatSort(order.filter(item => item !== entry)) }))}" title="Remove from the order"`
+                + ` aria-label="Remove ${columns[column].label} from the order">×</a></th>`;
+        };
 
         const csrf = escape(user.csrf);
-        const ratingRow = row => {
+        // A rating is one row; clicking it opens the detail row below with its platform specifics, the drawing and the delete form.
+        const ratingRows = (row, index) => {
             const id = escape(row.id), platform = escape(row.platform);
             const hasDrawing = existsSync(drawingFile(row.platform, row.id));
             const src = `/admin/drawings/${encodeURIComponent(row.platform)}/${encodeURIComponent(row.id)}.png`;
+            const minutes = seconds => escape(when(seconds).slice(0, -3));
             const game = row.game_name || row.game_title_id
-                ? `${escape(row.game_name ?? '')}<br><span class="muted">${escape([row.game_title_id, row.game_type].filter(Boolean).join(' · '))}</span>` : '<span class="muted">–</span>';
+                ? `${escape(row.game_name ?? '')} <span class="muted">${escape([row.game_title_id, row.game_type].filter(Boolean).join(' · '))}</span>` : '<span class="muted">–</span>';
             const actions = `<details><summary>Delete…</summary><form method="post" action="/admin/delete">`
                 + `<input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="platform" value="${platform}">`
                 + `<input type="hidden" name="id" value="${id}"><input type="hidden" name="back" value="${escape(back)}">`
                 + `<button class="btn btn-sm btn-danger" name="what" value="rating">Delete rating${hasDrawing ? ' and drawing' : ''}</button>`
                 + (hasDrawing ? '<button class="btn btn-sm btn-outline-danger" name="what" value="drawing">Delete only the drawing</button>' : '') + '</form></details>';
-            return `<tr><td>${escape(platformNames[row.platform] ?? row.platform)}<br><span class="muted">${id}</span></td>`
-                + `<td class="nowrap">${when(row.time)}</td><td class="nowrap">${when(row.receivedAt)}</td>`
-                + `<td class="nowrap">${face(row.content)}</td><td class="nowrap">${face(row.guide)}</td>`
-                + `<td>${row.duration ? escape(durationLabels[row.duration] ?? row.duration) : '<span class="muted">skipped</span>'}</td>`
-                + `<td>${escape(row.lang)}</td><td>${game}</td><td>${escape(row.build)}</td>`
-                + `<td class="drawing">${hasDrawing ? `<a href="${src}"><img src="${src}" alt="Drawing" loading="lazy"></a><span class="muted">${when(row.drawingAt)}</span>` : '<span class="muted">–</span>'}</td>`
-                + `<td>${actions}</td></tr>`;
+            const detail = `<dl class="detail">`
+                + `<dt>Platform</dt><dd>${escape(platformNames[row.platform] ?? row.platform)} <span class="muted">${id}</span></dd>`
+                + `<dt>Tour</dt><dd>${escape(row.tour)} <span class="muted">#${row.item_id}</span></dd>`
+                + `<dt>Favourite game</dt><dd>${game}</dd>`
+                + `<dt>Drawing</dt><dd class="drawing">${hasDrawing ? `<a href="${src}"><img src="${src}" alt="Drawing" loading="lazy"></a><span class="muted">${when(row.drawingAt)}</span>` : '<span class="muted">–</span>'}</dd>`
+                + `<dt>Submitted</dt><dd>${when(row.time)}</dd><dt>Received</dt><dd>${when(row.receivedAt)}</dd><dt>Language</dt><dd>${escape(row.lang)}</dd><dt>Build</dt><dd>${escape(row.build)}</dd>`
+                + `<dt>Shop</dt><dd>${escape(serverName(serverOf(row.scope)))} · ${escape(row.organizer)}/${escape(row.event)}</dd>`
+                + `<dt></dt><dd>${actions}</dd></dl>`;
+            return `<tr data-detail="d${index}" tabindex="0" aria-expanded="false" aria-controls="d${index}">`
+                + `<td class="nowrap">${row.start == null ? '<span class="muted" title="Not in the shop (any more)">–</span>' : minutes(row.start)}</td>`
+                + `<td>${escape(row.tour)} <span class="muted">#${row.item_id}</span></td><td class="nowrap muted">${minutes(row.time)}</td>`
+                + `<td class="num">${rated(row.content, row.content)}</td><td class="num">${rated(row.guide, row.guide)}</td>`
+                + `<td class="nowrap">${row.duration ? rated(durationScore[row.duration], durationLabels[row.duration] ?? row.duration) : skipped}</td></tr>`
+                + `<tr class="detail" id="d${index}" hidden><td colspan="6">${detail}</td></tr>`;
         };
-        const head = '<thead><tr><th>Platform</th><th>Console time</th><th>Received</th><th>Content</th><th>Guide</th><th>Duration</th><th>Lang</th><th>Game</th><th>Build</th><th>Drawing</th><th></th></tr></thead>';
-        let sections = '', open = null;
-        for (const [index, row] of rows.entries()) {
-            const group = groupOf[(pageNumber - 1) * pageSize + index] ?? groups.at(-1);
-            if (group !== open) {
-                if (open) sections += '</tbody></table></div></section>';
-                open = group;
-                sections += `<section id="g${group.index}" class="card mb-4"><div class="card-header"><h2>${groupTitle(group)} · ${groupDay(group)}</h2>`
-                    + `<p class="muted">${groupScope(group)} · ${group.stats.count} ratings · content Ø ${average(group.stats.content, group.stats.contentCount)}`
-                    + ` · guide Ø ${average(group.stats.guide, group.stats.guideCount)}</p></div><div class="table-responsive"><table class="table table-striped table-hover mb-0">${head}<tbody>`;
-            }
-            sections += ratingRow(row);
-        }
-        if (open) sections += '</tbody></table></div></section>';
+        const table = rows.length
+            ? '<div class="card"><div class="table-responsive"><table class="table table-hover align-middle mb-0"><thead><tr>' + Object.keys(columns).map(heading).join('') + '</tr></thead><tbody>'
+                + rows.map(ratingRows).join('') + '</tbody></table></div></div>'
+            : '<p class="muted">No ratings for these filters.</p>';
         const pager = pages > 1 ? `<nav class="d-flex flex-wrap gap-2 align-items-center my-3">${pageNumber > 1 ? `<a class="btn btn-sm btn-outline-secondary" href="${escape(link({ page: String(pageNumber - 1) }))}">← Previous</a>` : ''}`
-            + `<span>Page ${pageNumber} of ${pages} · ratings ${(pageNumber - 1) * pageSize + 1}–${(pageNumber - 1) * pageSize + rows.length} of ${light.length}</span>`
+            + `<span>Page ${pageNumber} of ${pages} · ratings ${(pageNumber - 1) * pageSize + 1}–${(pageNumber - 1) * pageSize + rows.length} of ${total}</span>`
             + `${pageNumber < pages ? `<a class="btn btn-sm btn-outline-secondary" href="${escape(link({ page: String(pageNumber + 1) }))}">Next →</a>` : ''}</nav>` : '';
         html(res, 200, 'Hackertours ratings', {
             user: `<div class="d-flex align-items-center gap-2"><span class="navbar-text">${escape(user.name)}</span><a class="btn btn-sm btn-outline-secondary" href="/admin/logout">Log out</a></div>`,
-            main: `${form}<p class="muted">${light.length} ratings · times in Europe/Berlin</p>${summary}${pager}${sections}${pager}`,
+            main: `${form}<p class="muted">${total} ratings · times in Europe/Berlin · tour start from the shop · click a rating for its details</p>${pager}${table}${pager}`,
         });
     };
 
@@ -379,7 +386,7 @@ export function createAdmin({ db, drawingsPath, issuer, keys, clientId, clientSe
         if (what === 'rating') removeRating.run(platform, id); else removeDrawing.run(platform, id);
         console.log(`Admin deleted the ${what} ${platform}/${id}`);
         const back = new URLSearchParams(form.get('back') || '');
-        const kept = new URLSearchParams([...back].filter(([name]) => ['server', 'event', 'platform', 'tour', 'page'].includes(name)));
+        const kept = new URLSearchParams([...back].filter(([name]) => ['server', 'event', 'platform', 'tour', 'sort', 'page'].includes(name)));
         redirect(res, `/admin?${kept}`, [], 303);
     };
 
