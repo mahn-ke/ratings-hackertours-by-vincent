@@ -33,32 +33,29 @@ const serverName = server => server === '' ? 'legacy (no scope)' : server;
 const average = (sum, count) => count ? (sum / count).toFixed(1) : '–';
 const face = value => value == null ? '<span class="muted">skipped</span>' : `<span class="face">${faces[value]}</span> ${value}`;
 
+// The pages use halfmoon's stylesheet (Bootstrap 5 class names) from jsDelivr, pinned by version and Subresource Integrity;
+// the CSP allows exactly this file. A nonce'd script follows the system's light or dark mode.
+export const halfmoon = {
+    href: 'https://cdn.jsdelivr.net/npm/halfmoon@2.0.2/css/halfmoon.min.css',
+    integrity: 'sha384-Bt0PtZJL5yeBw7U6csMk6IfpylhusPj+U0rgP3I6bC2dxEP8c14sI8ElG/ydLier',
+};
+const themeScript = `const m=matchMedia('(prefers-color-scheme: dark)'),t=()=>document.documentElement.dataset.bsTheme=m.matches?'dark':'light';t();m.addEventListener('change',t);`;
 const css = `
-:root { color-scheme: light dark; --fg: #1d1d1f; --bg: #fff; --muted: #6b6b70; --line: #d8d8dc; --card: #f5f5f7; --accent: #0b63ce; --danger: #b3261e; }
-@media (prefers-color-scheme: dark) { :root { --fg: #ececef; --bg: #151517; --muted: #9a9aa2; --line: #34343a; --card: #1f1f23; --accent: #6aa8ff; --danger: #ff8a80; } }
-* { box-sizing: border-box; }
-body { margin: 0; font: 14px/1.45 system-ui, sans-serif; color: var(--fg); background: var(--bg); }
-header, main { padding: 12px 16px; max-width: 1400px; margin: 0 auto; }
-header { display: flex; gap: 12px; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--line); }
-h1 { font-size: 18px; margin: 0; } h2 { font-size: 16px; margin: 24px 0 4px; } a { color: var(--accent); }
-.muted { color: var(--muted); } .narrow { max-width: 420px; padding-top: 15vh; }
-.button, button { display: inline-block; padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg); font: inherit; text-decoration: none; cursor: pointer; }
-.danger { color: var(--danger); border-color: var(--danger); }
-form.filters { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: end; margin: 8px 0 16px; }
-form.filters label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
-select { font: inherit; padding: 4px; max-width: 320px; }
-.table { overflow-x: auto; } table { border-collapse: collapse; width: 100%; } th, td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--line); }
-th { font-size: 12px; color: var(--muted); font-weight: 600; white-space: nowrap; } td.num { text-align: right; white-space: nowrap; }
+.container-fluid { max-width: 1400px; } .muted { color: var(--bs-secondary-color); } .narrow { max-width: 420px; margin-top: 10vh; }
+main h2 { font-size: 1rem; margin: 0 0 2px; } .card-header p.muted { margin: 0; font-size: .875em; }
+.table th { font-size: .8125rem; color: var(--bs-secondary-color); font-weight: 600; white-space: nowrap; } td.num { text-align: right; white-space: nowrap; }
 .face { font-size: 18px; } .nowrap { white-space: nowrap; }
-.bar { display: flex; width: 160px; height: 10px; border-radius: 3px; overflow: hidden; background: var(--line); margin-top: 3px; }
+.bar { display: flex; width: 160px; height: 10px; border-radius: 3px; overflow: hidden; background: var(--bs-border-color); margin-top: 3px; }
 .bar span { display: block; height: 100%; } .d0 { background: #d64545; } .d1 { background: #e8a33d; } .d2 { background: #3a9d5d; } .d3 { background: #3d8be8; } .d4 { background: #7d4ad6; }
-.drawing img { display: block; max-width: 160px; max-height: 120px; background: #fff; border: 1px solid var(--line); image-rendering: pixelated; }
-details summary { cursor: pointer; color: var(--danger); } details form { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
-.pager { display: flex; gap: 8px; align-items: center; margin: 16px 0; }
+.drawing img { display: block; max-width: 160px; max-height: 120px; background: #fff; border: 1px solid var(--bs-border-color); border-radius: 4px; image-rendering: pixelated; }
+details summary { cursor: pointer; color: var(--bs-danger-text-emphasis); white-space: nowrap; } details form { display: flex; flex-direction: column; align-items: start; gap: 4px; margin-top: 4px; }
 `;
 
-const page = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">`
-    + `<meta name="robots" content="noindex"><title>${escape(title)}</title><style>${css}</style></head><body>${body}</body></html>`;
+const page = (title, body, nonce) => `<!doctype html><html lang="en" data-bs-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">`
+    + `<meta name="robots" content="noindex"><title>${escape(title)}</title><script nonce="${nonce}">${themeScript}</script>`
+    + `<link rel="stylesheet" href="${halfmoon.href}" integrity="${halfmoon.integrity}" crossorigin="anonymous"><style>${css}</style></head>`
+    + `<body><nav class="navbar bg-body-tertiary border-bottom mb-3"><div class="container-fluid flex-wrap gap-2"><span class="navbar-brand">Hackertours ratings</span>`
+    + `${body.user ?? ''}</div></nav><main class="container-fluid pb-4">${body.main}</main></body></html>`;
 
 function durationCell(counts, skipped) {
     const total = durations.reduce((sum, d) => sum + counts[d], 0);
@@ -137,14 +134,16 @@ export function createAdmin({ db, drawingsPath, issuer, keys, clientId, clientSe
     const cookie = (name, value, maxAge) => `${name}=${value}; Path=/admin; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
     const session = async req => enabled ? unseal(cookies(req).ratings_session, 'session') : null;
 
-    const headers = extra => ({
+    const headers = (extra, nonce) => ({
         'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', 'X-Frame-Options': 'DENY',
-        'Content-Security-Policy': 'default-src \'none\'; img-src \'self\'; style-src \'unsafe-inline\'; form-action \'self\'; frame-ancestors \'none\'; base-uri \'none\'',
+        // img-src data: is for the select arrows that halfmoon draws as SVG data URLs; only HTML pages get a script nonce.
+        'Content-Security-Policy': `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline' ${halfmoon.href}; ${nonce ? `script-src 'nonce-${nonce}'; ` : ''}form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
         ...extra,
     });
     const html = (res, status, title, body, setCookies = []) => {
-        res.writeHead(status, headers({ 'Content-Type': 'text/html; charset=utf-8', ...(setCookies.length && { 'Set-Cookie': setCookies }) }));
-        res.end(page(title, body));
+        const nonce = random();
+        res.writeHead(status, headers({ 'Content-Type': 'text/html; charset=utf-8', ...(setCookies.length && { 'Set-Cookie': setCookies }) }, nonce));
+        res.end(page(title, typeof body === 'string' ? { main: body } : body, nonce));
     };
     const redirect = (res, location, setCookies = [], status = 302) => {
         res.writeHead(status, headers({ Location: location, ...(setCookies.length && { 'Set-Cookie': setCookies }) }));
@@ -154,10 +153,10 @@ export function createAdmin({ db, drawingsPath, issuer, keys, clientId, clientSe
         res.writeHead(status, headers({ 'Content-Type': 'text/plain; charset=utf-8' }));
         res.end(message);
     };
-    const box = (message, action = '<a class="button" href="/admin/login">Log in with SSO</a>') => `<main class="narrow"><h1>Hackertours ratings</h1>`
-        + `<p>${message}</p>${action}</main>`;
+    const box = (message, action = '<a class="btn btn-primary" href="/admin/login">Log in with SSO</a>', tone = 'danger') => `<div class="card mx-auto narrow"><div class="card-body">`
+        + `<h1 class="h4 card-title">Admin viewer</h1><div class="alert alert-${tone}" role="alert">${message}</div>${action}</div></div>`;
     const forbidden = (res, setCookies) => html(res, 403, 'Not authorised', box('Not authorised: this account is not an administrator.',
-        '<a class="button" href="/admin/login?prompt=login">Log in with another account</a>'), setCookies);
+        '<a class="btn btn-primary" href="/admin/login?prompt=login">Log in with another account</a>'), setCookies);
 
     const login = async (req, res, url) => {
         const state = random(), nonce = random(), verifier = random();
@@ -294,12 +293,13 @@ export function createAdmin({ db, drawingsPath, issuer, keys, clientId, clientSe
         const link = (changes = {}) => `/admin?${new URLSearchParams({ ...params, ...changes })}`;
         const back = new URLSearchParams({ ...params, page: String(pageNumber) }).toString();
         const option = (value, label, selected) => `<option value="${escape(value)}"${value === selected ? ' selected' : ''}>${escape(label)}</option>`;
-        const select = (name, label, options) => `<label>${label}<select name="${name}">${options.join('')}</select></label>`;
+        const select = (name, label, options) => `<div class="col-12 col-sm-6 col-lg"><label class="form-label small mb-1" for="${name}">${label}</label>`
+            + `<select name="${name}" id="${name}" class="form-select">${options.join('')}</select></div>`;
         const groupTitle = group => `${escape(group.row.tour)} <span class="muted">#${group.row.item_id}</span>`;
         const groupDay = group => escape(dayLabel.format(new Date(group.row.time * 1000)));
         const groupScope = group => `${escape(serverName(serverOf(group.row.scope)))} · ${escape(group.row.organizer)}/${escape(group.row.event)}`;
 
-        const form = `<form class="filters" method="get" action="/admin">`
+        const form = `<form class="row g-2 align-items-end mb-3" method="get" action="/admin">`
             + select('server', 'Shop server', [option(all, 'all servers', state.server),
                 ...[...state.servers].map(([server, { count }]) => option(server, `${serverName(server)} (${count})`, state.server))])
             + select('event', 'Event', [option(all, 'all events', state.event),
@@ -308,13 +308,13 @@ export function createAdmin({ db, drawingsPath, issuer, keys, clientId, clientSe
                 ...Object.entries(platformNames).map(([platform, name]) => option(platform, name, state.platform))])
             + select('tour', 'Tour', [option(all, 'all tours', String(state.tour)),
                 ...[...state.tours].sort((a, b) => a[0] - b[0]).map(([id, { title, count }]) => option(String(id), `#${id} ${title} (${count})`, String(state.tour)))])
-            + '<button type="submit">Show</button></form>';
+            + '<div class="col-auto"><button type="submit" class="btn btn-primary">Show</button></div></form>';
 
-        const summary = `<div class="table"><table><thead><tr><th>Tour</th><th>Day (Europe/Berlin)</th><th>Shop</th><th>Ratings</th><th>Content Ø</th><th>Guide Ø</th><th>Duration</th></tr></thead><tbody>`
+        const summary = `<div class="card mb-4"><div class="table-responsive"><table class="table table-hover align-middle mb-0"><thead><tr><th>Tour</th><th>Day (Europe/Berlin)</th><th>Shop</th><th>Ratings</th><th>Content Ø</th><th>Guide Ø</th><th>Duration</th></tr></thead><tbody>`
             + groups.map(group => `<tr><td><a href="${escape(link({ page: String(Math.floor(group.start / pageSize) + 1) }))}#g${group.index}">${groupTitle(group)}</a></td>`
                 + `<td class="nowrap">${groupDay(group)}</td><td class="muted">${groupScope(group)}</td>${statsCells(group.stats)}</tr>`).join('')
             + (groups.length ? `<tr><th colspan="3">All ${groups.length} groups</th>${statsCells(total)}</tr>` : '<tr><td colspan="7" class="muted">No ratings for these filters.</td></tr>')
-            + '</tbody></table></div>';
+            + '</tbody></table></div></div>';
 
         const csrf = escape(user.csrf);
         const ratingRow = row => {
@@ -326,8 +326,8 @@ export function createAdmin({ db, drawingsPath, issuer, keys, clientId, clientSe
             const actions = `<details><summary>Delete…</summary><form method="post" action="/admin/delete">`
                 + `<input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="platform" value="${platform}">`
                 + `<input type="hidden" name="id" value="${id}"><input type="hidden" name="back" value="${escape(back)}">`
-                + `<button class="danger" name="what" value="rating">Delete rating${hasDrawing ? ' and drawing' : ''}</button>`
-                + (hasDrawing ? '<button class="danger" name="what" value="drawing">Delete only the drawing</button>' : '') + '</form></details>';
+                + `<button class="btn btn-sm btn-danger" name="what" value="rating">Delete rating${hasDrawing ? ' and drawing' : ''}</button>`
+                + (hasDrawing ? '<button class="btn btn-sm btn-outline-danger" name="what" value="drawing">Delete only the drawing</button>' : '') + '</form></details>';
             return `<tr><td>${escape(platformNames[row.platform] ?? row.platform)}<br><span class="muted">${id}</span></td>`
                 + `<td class="nowrap">${when(row.time)}</td><td class="nowrap">${when(row.receivedAt)}</td>`
                 + `<td class="nowrap">${face(row.content)}</td><td class="nowrap">${face(row.guide)}</td>`
@@ -341,20 +341,22 @@ export function createAdmin({ db, drawingsPath, issuer, keys, clientId, clientSe
         for (const [index, row] of rows.entries()) {
             const group = groupOf[(pageNumber - 1) * pageSize + index] ?? groups.at(-1);
             if (group !== open) {
-                if (open) sections += '</tbody></table></div>';
+                if (open) sections += '</tbody></table></div></section>';
                 open = group;
-                sections += `<section id="g${group.index}"><h2>${groupTitle(group)} · ${groupDay(group)}</h2>`
+                sections += `<section id="g${group.index}" class="card mb-4"><div class="card-header"><h2>${groupTitle(group)} · ${groupDay(group)}</h2>`
                     + `<p class="muted">${groupScope(group)} · ${group.stats.count} ratings · content Ø ${average(group.stats.content, group.stats.contentCount)}`
-                    + ` · guide Ø ${average(group.stats.guide, group.stats.guideCount)}</p><div class="table"><table>${head}<tbody>`;
+                    + ` · guide Ø ${average(group.stats.guide, group.stats.guideCount)}</p></div><div class="table-responsive"><table class="table table-striped table-hover mb-0">${head}<tbody>`;
             }
             sections += ratingRow(row);
         }
-        if (open) sections += '</tbody></table></div>';
-        const pager = pages > 1 ? `<nav class="pager">${pageNumber > 1 ? `<a class="button" href="${escape(link({ page: String(pageNumber - 1) }))}">← Previous</a>` : ''}`
+        if (open) sections += '</tbody></table></div></section>';
+        const pager = pages > 1 ? `<nav class="d-flex flex-wrap gap-2 align-items-center my-3">${pageNumber > 1 ? `<a class="btn btn-sm btn-outline-secondary" href="${escape(link({ page: String(pageNumber - 1) }))}">← Previous</a>` : ''}`
             + `<span>Page ${pageNumber} of ${pages} · ratings ${(pageNumber - 1) * pageSize + 1}–${(pageNumber - 1) * pageSize + rows.length} of ${light.length}</span>`
-            + `${pageNumber < pages ? `<a class="button" href="${escape(link({ page: String(pageNumber + 1) }))}">Next →</a>` : ''}</nav>` : '';
-        html(res, 200, 'Hackertours ratings', `<header><h1>Hackertours ratings</h1><span class="muted">${escape(user.name)} · <a href="/admin/logout">Log out</a></span></header>`
-            + `<main>${form}<p class="muted">${light.length} ratings · times in Europe/Berlin</p>${summary}${pager}${sections}${pager}</main>`);
+            + `${pageNumber < pages ? `<a class="btn btn-sm btn-outline-secondary" href="${escape(link({ page: String(pageNumber + 1) }))}">Next →</a>` : ''}</nav>` : '';
+        html(res, 200, 'Hackertours ratings', {
+            user: `<div class="d-flex align-items-center gap-2"><span class="navbar-text">${escape(user.name)}</span><a class="btn btn-sm btn-outline-secondary" href="/admin/logout">Log out</a></div>`,
+            main: `${form}<p class="muted">${light.length} ratings · times in Europe/Berlin</p>${summary}${pager}${sections}${pager}`,
+        });
     };
 
     const remove = async (req, res, user) => {
@@ -383,13 +385,13 @@ export function createAdmin({ db, drawingsPath, issuer, keys, clientId, clientSe
 
     // Handles the /admin routes.
     return async (req, res, url) => {
-        if (!enabled) return html(res, 503, 'Admin viewer', box('The admin login is not configured.', ''));
+        if (!enabled) return html(res, 503, 'Admin viewer', box('The admin login is not configured.', '', 'warning'));
         const path = url.pathname;
         if (req.method === 'GET' && path === '/admin/login') return login(req, res, url);
         if (req.method === 'GET' && path === '/admin/callback') return callback(req, res, url);
         if (req.method === 'GET' && path === '/admin/logout') return redirect(res, '/admin', [cookie('ratings_session', '', 0)]);
         const user = await session(req);
-        if (req.method === 'GET' && path === '/admin') return user ? viewer(res, url, user) : html(res, 200, 'Hackertours ratings', box('Administrators only.'));
+        if (req.method === 'GET' && path === '/admin') return user ? viewer(res, url, user) : html(res, 200, 'Hackertours ratings', box('Administrators only.', undefined, 'secondary'));
         const drawn = /^\/admin\/drawings\/([^/]+)\/([^/]+)\.png$/.exec(path);
         if (req.method === 'GET' && drawn) {
             if (!user) return text(res, 403, 'Not authorised');

@@ -102,7 +102,9 @@ login button, or "not authorised" after logging in; the drawing and delete route
   only the drawing. It needs the session's CSRF token, refuses another `Origin` and cross-site `Sec-Fetch-Site`, and logs the
   platform and id. A console that still retries a deleted rating stores it again (its queue normally sent it long before).
 
-The pages are server-rendered HTML with inline CSS, no script, and a `Content-Security-Policy` of `default-src 'none'`. Without
+The pages are server-rendered HTML styled with [halfmoon](https://www.gethalfmoon.com) 2.0.2 from jsDelivr (pinned with Subresource
+Integrity), a little inline CSS, and one nonce'd script that follows the system's light or dark mode. The `Content-Security-Policy`
+is `default-src 'none'` and allows exactly that stylesheet, `data:` images (halfmoon's select arrows) and the nonce'd script. Without
 all four settings below the viewer is off (503 at `/admin`); with only some of them, a `SESSION_SECRET` shorter than 32
 characters or an invalid `APP_BASE_URL`, it is off with a warning in the log (the values are never logged).
 

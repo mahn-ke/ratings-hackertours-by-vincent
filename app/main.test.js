@@ -383,6 +383,29 @@ test('the admin viewer is off without its settings and shows no data', async t =
     }
 });
 
+test('every admin page links the pinned halfmoon stylesheet, and the CSP allows exactly that file', async t => {
+    const href = 'https://cdn.jsdelivr.net/npm/halfmoon@2.0.2/css/halfmoon.min.css';
+    const integrity = 'sha384-Bt0PtZJL5yeBw7U6csMk6IfpylhusPj+U0rgP3I6bC2dxEP8c14sI8ElG/ydLier';
+    const { post, base, get } = await adminFixture(t);
+    assert.equal((await post()).status, 201);
+    const { session } = await login(base);
+    const denied = await login(base, { resourceAccess: { account: { roles: ['manage-users'] } } });
+    const unconfigured = await fixture(t);
+    const pages = [await get('/admin', session), await get('/admin'), denied.callback, await fetch(`${unconfigured.base}/admin`)];
+    for (const response of pages) {
+        const html = await response.text();
+        const nonce = /<script nonce="([^"]+)">/.exec(html)[1];
+        assert.equal([...html.matchAll(/<link [^>]*>/g)].length, 1);
+        assert.match(html, new RegExp(`<link rel="stylesheet" href="${href.replace(/[./]/g, '\\$&')}" integrity="${integrity.replace(/[+/]/g, '\\$&')}" crossorigin="anonymous">`));
+        assert.equal([...html.matchAll(/<script/g)].length, 1);
+        // Styles stay 'unsafe-inline' (the duration bars set their widths inline); scripts need the page's nonce.
+        assert.equal(response.headers.get('content-security-policy'),
+            `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline' ${href}; script-src 'nonce-${nonce}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`);
+        assert.equal(response.headers.get('referrer-policy'), 'same-origin');
+    }
+    assert.equal(denied.callback.status, 403);
+});
+
 test('anonymous users and non-admins see a login button or "not authorised", never a rating or a drawing', async t => {
     let clock = nowSeconds * 1000;
     const { post, put, base, get, remove } = await adminFixture(t, { now: () => clock });
@@ -509,7 +532,7 @@ test('the admin listing filters by shop server, event, platform and tour, groupe
         return response.text();
     };
     const count = page => Number(/<p class="muted">(\d+) ratings · times in Europe\/Berlin/.exec(page)[1]);
-    const sections = page => [...page.matchAll(/<section id="g\d+"><h2>(.*?)<\/h2><p class="muted">(.*?)<\/p>/g)].map(match => `${match[1]} | ${match[2]}`);
+    const sections = page => [...page.matchAll(/<section id="g\d+" class="card mb-4"><div class="card-header"><h2>(.*?)<\/h2><p class="muted">(.*?)<\/p><\/div>/g)].map(match => `${match[1]} | ${match[2]}`);
 
     // Without filters: the newest shop server and its newest event.
     const page = await html('');
