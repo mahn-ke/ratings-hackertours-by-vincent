@@ -17,13 +17,17 @@ const string = max => value => typeof value === 'string' && length(value) <= max
 const nullable = check => value => value === null || check(value);
 const integer = (min, max = Number.MAX_SAFE_INTEGER) => value => Number.isSafeInteger(value) && value >= min && value <= max;
 const oneOf = (...values) => value => values.includes(value);
-// The fields of a rating, in their column order; the request body has exactly these.
+// The shop scope of SCOPE.md in hackertours-apps: `host[:port][/prefix]/organizer/event`, lowercase, at most 200 bytes.
+export const scopePattern = /^[a-z0-9.-]+(?::[0-9]{1,5})?(?:\/[a-z0-9._~-]+)*\/[a-z0-9._-]+\/[a-z0-9._-]+$/;
+const scope = value => typeof value === 'string' && value.length <= 200 && scopePattern.test(value);
+// The fields of a rating, in their column order; the request body has exactly these, except that the optional ones may be left out.
 const fields = {
     id: value => typeof value === 'string' && idPattern.test(value),
     time: integer(0),
     session: nullable(string(64)),
     organizer: string(64),
     event: string(64),
+    scope,
     item_id: integer(0),
     tour: string(200),
     lang: oneOf('en', 'de'),
@@ -36,6 +40,8 @@ const fields = {
     build: string(64),
 };
 const names = Object.keys(fields);
+// Optional fields and the value a rating without them is stored with: no scope is the legacy scope "" of released apps.
+const defaults = { scope: '' };
 
 export function createApp({
     databasePath = process.env.DATABASE_PATH || '/data/ratings.sqlite',
@@ -64,11 +70,15 @@ export function createApp({
     db.exec(`PRAGMA journal_mode = WAL;
         CREATE TABLE IF NOT EXISTS ratings (
             platform TEXT NOT NULL, id TEXT NOT NULL, time INTEGER NOT NULL, session TEXT,
-            organizer TEXT NOT NULL, event TEXT NOT NULL, item_id INTEGER NOT NULL, tour TEXT NOT NULL, lang TEXT NOT NULL,
+            organizer TEXT NOT NULL, event TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', item_id INTEGER NOT NULL, tour TEXT NOT NULL, lang TEXT NOT NULL,
             content INTEGER, guide INTEGER, duration TEXT,
             game_title_id TEXT, game_name TEXT, game_type TEXT, build TEXT NOT NULL,
             PRIMARY KEY (platform, id)
         );`);
+    // A database of the first version has no scope column: its ratings are of the legacy scope.
+    if (!db.prepare('SELECT name FROM pragma_table_info(\'ratings\') WHERE name = \'scope\'').get()) {
+        db.exec(`ALTER TABLE ratings ADD COLUMN scope TEXT NOT NULL DEFAULT ''`);
+    }
     const columns = ['platform', ...names];
     const insert = db.prepare(`INSERT INTO ratings (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`);
     const byId = db.prepare(`SELECT ${columns.join(', ')} FROM ratings WHERE platform = ? AND id = ?`);
@@ -124,11 +134,12 @@ export function createApp({
         if (!body || Array.isArray(body) || typeof body !== 'object') return send(res, 400, { error: 'Body must be a JSON object' });
         const unknown = Object.keys(body).filter(name => !Object.hasOwn(fields, name));
         if (unknown.length) return send(res, 400, { error: `Unknown fields: ${unknown.join(', ')}` });
-        const invalid = names.filter(name => !Object.hasOwn(body, name) || !fields[name](body[name]));
+        const invalid = names.filter(name => Object.hasOwn(body, name) ? !fields[name](body[name]) : !Object.hasOwn(defaults, name));
         if (invalid.length) return send(res, 400, { error: `Missing or invalid fields: ${invalid.join(', ')}` });
-        const existing = byId.get(platform, body.id);
+        const rating = { ...defaults, ...body };
+        const existing = byId.get(platform, rating.id);
         if (existing) return send(res, 200, existing);
-        insert.run(platform, ...names.map(name => body[name]));
+        insert.run(platform, ...names.map(name => rating[name]));
         return send(res, 201, byId.get(platform, body.id));
     };
 

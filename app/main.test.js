@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { generateKeyPair, exportJWK, createLocalJWKSet, SignJWT } from 'jose';
+import { DatabaseSync } from 'node:sqlite';
 import { createApp } from './main.js';
 
 const issuer = 'https://keycloak.example/realms/test';
@@ -61,7 +62,7 @@ test('stores a rating with the platform of its token and is idempotent per platf
     const created = await post();
     assert.equal(created.status, 201);
     const row = await created.json();
-    assert.deepEqual(row, { platform: '3ds', ...valid });
+    assert.deepEqual(row, { platform: '3ds', ...valid, scope: '' });
     const retry = await post({ ...valid, content: 1, tour: 'changed' });
     assert.equal(retry.status, 200);
     assert.deepEqual(await retry.json(), row);
@@ -73,7 +74,7 @@ test('stores a rating with the platform of its token and is idempotent per platf
     const skipped = { ...valid, id: 'skipped', session: null, content: null, guide: null, duration: null, game_title_id: null, game_name: null, game_type: null };
     const stored = await post(skipped);
     assert.equal(stored.status, 201);
-    assert.deepEqual(await stored.json(), { platform: '3ds', ...skipped });
+    assert.deepEqual(await stored.json(), { platform: '3ds', ...skipped, scope: '' });
     const longest = { ...valid, id: 'x'.repeat(64), session: 's'.repeat(64), organizer: 'o'.repeat(64), event: 'e'.repeat(64), tour: 'ü'.repeat(200),
         game_title_id: 't'.repeat(32), game_name: 'g'.repeat(200), build: 'b'.repeat(64), item_id: 0, time: 0, content: 1, guide: 5, game_type: 'arcade', lang: 'en' };
     assert.equal((await post(longest)).status, 201);
@@ -96,12 +97,55 @@ test('rejects malformed ratings without storing them', async t => {
         ...['ok', 'PERFECT', 3].map(duration => ({ ...valid, duration })),
         ...['t'.repeat(33), 7].map(game_title_id => ({ ...valid, game_title_id })),
         { ...valid, game_name: 'g'.repeat(201) }, { ...valid, game_type: 'cartridge' },
-        ...['b'.repeat(65), null].map(build => ({ ...valid, build }))];
+        ...['b'.repeat(65), null].map(build => ({ ...valid, build })),
+        ...['', null, 1, 'Tickets.example/hackertours/40c3', 'https://tickets.example/hackertours/40c3', 'tickets.example/hackertours/40c3/',
+            'hackertours/40c3', 'tickets.example:123456/hackertours/40c3', 'tickets.example/hacker tours/40c3',
+            `${'a'.repeat(190)}.example/hackertours/40c3`].map(scope => ({ ...valid, scope }))];
     for (const body of cases) assert.equal((await post(body)).status, 400, JSON.stringify(body));
     assert.equal((await post(valid, await token(), { 'Content-Type': 'text/plain' })).status, 400);
     assert.equal((await post('{')).status, 400);
     assert.equal((await post(JSON.stringify({ ...valid, tour: 'x'.repeat(4096) }))).status, 400);
     assert.equal((await post()).status, 201);
+});
+
+test('stores the optional shop scope, the legacy scope "" without one', async t => {
+    const { post } = await fixture(t);
+    const scopes = ['tickets.hamburg.ccc.de/hackertours/40c3', '127.0.0.1:8345/hackertours/40c3', 'pretix.example:8443/shop/hackertours/40c3',
+        `${'a'.repeat(175)}.example/hackertours/40c3`];
+    for (const [index, scope] of scopes.entries()) {
+        const response = await post({ ...valid, id: `scoped-${index}`, scope });
+        assert.equal(response.status, 201, scope);
+        assert.deepEqual(await response.json(), { platform: '3ds', ...valid, id: `scoped-${index}`, scope });
+    }
+    assert.equal((await (await post()).json()).scope, '');
+    // A retry returns the stored row, whatever scope it sends.
+    const retry = await post({ ...valid, id: 'scoped-0', scope: scopes[1] });
+    assert.equal(retry.status, 200);
+    assert.equal((await retry.json()).scope, scopes[0]);
+});
+
+test('a database without the scope column gets one, its ratings of the legacy scope', async t => {
+    const directory = mkdtempSync(`.test-data-${process.pid}-`);
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const databasePath = `${directory}/ratings.sqlite`;
+    const old = new DatabaseSync(databasePath);
+    old.exec(`CREATE TABLE ratings (
+            platform TEXT NOT NULL, id TEXT NOT NULL, time INTEGER NOT NULL, session TEXT,
+            organizer TEXT NOT NULL, event TEXT NOT NULL, item_id INTEGER NOT NULL, tour TEXT NOT NULL, lang TEXT NOT NULL,
+            content INTEGER, guide INTEGER, duration TEXT,
+            game_title_id TEXT, game_name TEXT, game_type TEXT, build TEXT NOT NULL,
+            PRIMARY KEY (platform, id)
+        );`);
+    const columns = Object.keys(valid);
+    old.prepare(`INSERT INTO ratings (platform, ${columns.join(', ')}) VALUES (?, ${columns.map(() => '?').join(', ')})`).run('3ds', ...Object.values(valid));
+    old.close();
+    const { post } = await fixture(t, { databasePath, drawingsPath: `${directory}/drawings` });
+    const known = await post();
+    assert.equal(known.status, 200);
+    assert.deepEqual(await known.json(), { platform: '3ds', ...valid, scope: '' });
+    const scoped = await post({ ...valid, id: 'new', scope: 'tickets.hamburg.ccc.de/hackertours/40c3' });
+    assert.equal(scoped.status, 201);
+    assert.equal((await scoped.json()).scope, 'tickets.hamburg.ccc.de/hackertours/40c3');
 });
 
 test('requires a valid signed, unexpired, issuer-matched token of an allowed client', async t => {

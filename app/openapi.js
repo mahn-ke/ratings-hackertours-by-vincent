@@ -12,6 +12,10 @@ const submission = {
         session: nullable(text(64, 'The console\'s session of the tour, if it has one.')),
         organizer: text(64, 'The shop\'s organizer slug.'),
         event: text(64, 'The shop\'s event slug.'),
+        scope: {
+            type: 'string', maxLength: 200, pattern: '^[a-z0-9.-]+(?::[0-9]{1,5})?(?:/[a-z0-9._~-]+)*/[a-z0-9._-]+/[a-z0-9._-]+$',
+            description: 'Optional: the shop scope host[:port][/prefix]/organizer/event (e.g. tickets.hamburg.ccc.de/hackertours/40c3), which keeps the ratings of two shops apart. Left out, the rating is of the legacy scope and stored with "".',
+        },
         item_id: { type: 'integer', minimum: 0, description: 'The shop item (tour) id.' },
         tour: text(200, 'The tour\'s title as shown.'),
         lang: { type: 'string', enum: ['en', 'de'], description: 'The language the guest rated in.' },
@@ -25,8 +29,8 @@ const submission = {
     },
 };
 const rating = {
-    type: 'object', additionalProperties: false, required: ['platform', ...submission.required],
-    properties: { platform, ...submission.properties },
+    type: 'object', additionalProperties: false, required: ['platform', ...submission.required, 'scope'],
+    properties: { platform, ...submission.properties, scope: { ...submission.properties.scope, pattern: undefined, description: 'The submitted shop scope, or "" for a rating without one.' } },
 };
 const drawing = {
     type: 'object', additionalProperties: false, required: ['platform', 'id', 'bytes'],
@@ -51,7 +55,7 @@ export const openapi = {
         '/healthz': { get: { operationId: 'getHealth', summary: 'Check the service and database', responses: { 200: response('Healthy', { type: 'object', properties: { status: { type: 'string', enum: ['ok'] } } }) } } },
         '/api/ratings': { post: {
             operationId: 'submitRating', summary: 'Submit a rating', security: [{ bearer: [] }],
-            description: `${authDescription} Send application/json, at most 4096 bytes, with exactly the documented fields (unknown or missing ones are rejected). A known (platform, id) returns the stored row unchanged, even if the submitted fields differ.`,
+            description: `${authDescription} Send application/json, at most 4096 bytes, with exactly the documented fields (unknown or missing ones are rejected; only scope is optional). A known (platform, id) returns the stored row unchanged, even if the submitted fields differ.`,
             requestBody: { required: true, content: json(submission) },
             responses: {
                 200: response('Idempotent retry; the stored rating', rating), 201: response('Rating stored', rating),

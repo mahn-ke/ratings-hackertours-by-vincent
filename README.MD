@@ -22,10 +22,12 @@ machine-readable API is at `/openapi.json`.
 
 ### POST /api/ratings
 
-`Content-Type: application/json`, at most 4096 bytes, with **exactly** these fields (an unknown or missing one is a 400):
+`Content-Type: application/json`, at most 4096 bytes, with **exactly** these fields (an unknown or missing one is a 400; only
+`scope` may be left out):
 
 ```json
-{"id":"r-1792956000.abc","time":1792956000,"session":"a1b2c3d4","organizer":"hackertours","event":"40c3","item_id":17,
+{"id":"r-1792956000.abc","time":1792956000,"session":"a1b2c3d4","organizer":"hackertours","event":"40c3",
+ "scope":"tickets.hamburg.ccc.de/hackertours/40c3","item_id":17,
  "tour":"Hackertour (Deutsch)","lang":"de","content":5,"guide":4,"duration":"perfect",
  "game_title_id":"4D5307E6","game_name":"Halo 3","game_type":"disc","build":"1.4.0"}
 ```
@@ -36,6 +38,7 @@ machine-readable API is at `/openapi.json`.
 | time | integer Unix **seconds** ≥ 0 (the console's clock) |
 | session | string of at most 64 characters, or `null` |
 | organizer, event | the shop's slugs, strings of at most 64 characters |
+| scope | optional: the shop scope `host[:port][/prefix]/organizer/event` (`SCOPE.md` in hackertours-apps), at most 200 characters, `^[a-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._~-]+)*/[a-z0-9._-]+/[a-z0-9._-]+$`; left out (released apps), the rating is of the legacy scope and stored with `""` |
 | item_id | integer ≥ 0, the shop item of the tour |
 | tour | string of at most 200 characters |
 | lang | `en` or `de` |
@@ -48,7 +51,12 @@ machine-readable API is at `/openapi.json`.
 
 Lengths count characters (code points), not bytes. Both 200 and 201 return the stored row: the fields above plus `platform`
 (`3ds`, `xbox`, `switch` or `gba`, from the token's `azp`; never send it). Keep the same id across retries: a known
-(platform, id) returns the stored row unchanged, even when the new fields differ.
+(platform, id) returns the stored row unchanged, even when the new fields differ. The row always has `scope` (`""` for a
+rating sent without one).
+
+The scope keeps the ratings of two shops apart (e.g. the live `tickets.hamburg.ccc.de` and a local `127.0.0.1:8345` with
+the same organizer and event). There is no read API; reports on the database filter by it, e.g.
+`SELECT * FROM ratings WHERE scope = 'tickets.hamburg.ccc.de/hackertours/40c3'` (`scope = ''` for released apps).
 
 ### PUT /api/ratings/{id}/drawing
 
@@ -95,7 +103,8 @@ protection against forged ratings.
 
 Compose publishes host port **3023** and keeps the database and the drawings in the named volume `ratings`. The process runs as
 the unprivileged `node` user. The generated backup/restore workflows cover named Compose volumes; for a consistent manual
-snapshot stop the app first (the WAL/SHM files belong to the database).
+snapshot stop the app first (the WAL/SHM files belong to the database). A database of the first version gets the `scope`
+column at start (`ALTER TABLE`, its ratings with `""`).
 
 ## Development and deployment
 
